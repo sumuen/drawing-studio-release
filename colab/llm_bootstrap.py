@@ -1,6 +1,7 @@
 """Executed inside the Colab Jupyter kernel for LLM serving (llama-server & ninfer-serve, loopback only)."""
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 
@@ -329,58 +331,197 @@ def _download_file(url: str, dest: Path, headers: dict[str, str] | None = None):
     part.replace(dest)
 
 
-def _download_from_drive(file_id: str, drive_token: str, dest: Path, *, expected_sha256: str | None = None) -> Path:
+DRIVE_PARALLEL_MIN_BYTES = 128 * 1024 * 1024
+DRIVE_PARALLEL_CHUNK_BYTES = 64 * 1024 * 1024
+DRIVE_PARALLEL_DEFAULT_WORKERS = 8
+DRIVE_PARALLEL_MAX_WORKERS = 12
+
+
+class _RangeNotSupportedError(RuntimeError):
+    """Raised when an upstream endpoint ignores HTTP Range requests and returns HTTP 200."""
+
+
+def _resolve_drive_workers() -> int:
+    raw = str(os.environ.get('DRAWING_LLM_DRIVE_WORKERS') or DRIVE_PARALLEL_DEFAULT_WORKERS).strip()
+    try:
+        parsed = int(raw)
+    except ValueError:
+        parsed = DRIVE_PARALLEL_DEFAULT_WORKERS
+    return max(1, min(DRIVE_PARALLEL_MAX_WORKERS, parsed))
+
+
+def _download_drive_parallel_range(
+    file_id: str,
+    auth_headers: dict[str, str],
+    part_path: Path,
+    expected_size: int,
+    *,
+    workers: int,
+    chunk_bytes: int = DRIVE_PARALLEL_CHUNK_BYTES,
+) -> None:
+    """Pull a large Drive file with concurrent HTTP Range workers via os.pwrite.
+
+    Single-stream Drive downloads from Colab average ~15 MiB/s, which causes 30+ GiB
+    NInfer bundles to hit the 600s bootstrap timeout; 8 concurrent Range streams saturate
+    ~150 MiB/s and stay well within the budget.
+    """
+    import requests
+
+    media_url = f'https://www.googleapis.com/drive/v3/files/{file_id}'
+    byte_ranges = [
+        (start, min(start + chunk_bytes - 1, expected_size - 1))
+        for start in range(0, expected_size, chunk_bytes)
+    ]
+    fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR, 0o644)
+    os.ftruncate(fd, expected_size)
+
+    completed_bytes = 0
+    progress_lock = threading.Lock()
+    started_at = time.monotonic()
+
+    def fetch_slice(byte_range: tuple[int, int]) -> int:
+        nonlocal completed_bytes
+        start_byte, end_byte = byte_range
+        slice_length = end_byte - start_byte + 1
+        req_headers = {**auth_headers, 'Range': f'bytes={start_byte}-{end_byte}'}
+        for attempt in range(5):
+            try:
+                resp = requests.get(
+                    media_url,
+                    params={'alt': 'media', 'supportsAllDrives': 'true'},
+                    headers=req_headers,
+                    timeout=(30, 180),
+                )
+                if resp.status_code == 200:
+                    raise _RangeNotSupportedError('Drive media endpoint returned HTTP 200 instead of 206')
+                if resp.status_code != 206:
+                    if attempt < 4 and resp.status_code in (429, 500, 502, 503, 504):
+                        time.sleep(2 ** attempt)
+                        continue
+                    resp.raise_for_status()
+                slice_bytes = resp.content
+                if len(slice_bytes) != slice_length:
+                    raise RuntimeError(f'Range 长度不符: {len(slice_bytes)} != {slice_length}')
+                os.pwrite(fd, slice_bytes, start_byte)
+                with progress_lock:
+                    completed_bytes += slice_length
+                return slice_length
+            except _RangeNotSupportedError:
+                raise
+            except Exception:
+                if attempt >= 4:
+                    raise
+                time.sleep(2 ** attempt)
+        return slice_length
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(fetch_slice, rng) for rng in byte_ranges]
+            finished_slices = 0
+            for fut in concurrent.futures.as_completed(futures):
+                fut.result()
+                finished_slices += 1
+                if finished_slices % 16 == 0 or finished_slices == len(byte_ranges):
+                    elapsed = max(0.1, time.monotonic() - started_at)
+                    mib_per_sec = (completed_bytes / (1024 * 1024)) / elapsed
+                    print(
+                        f'Drawing Studio LLM: Drive 并发拉取 {completed_bytes / (1024 ** 3):.2f}/'
+                        f'{expected_size / (1024 ** 3):.2f} GiB ({mib_per_sec:.1f} MiB/s)',
+                        flush=True,
+                    )
+    finally:
+        os.close(fd)
+
+
+def _download_drive_sequential(
+    file_id: str,
+    auth_headers: dict[str, str],
+    part_path: Path,
+    expected_size: int,
+) -> None:
+    import requests
+
+    for attempt in range(4):
+        offset = part_path.stat().st_size if part_path.exists() else 0
+        req_headers = {**auth_headers}
+        if offset > 0:
+            req_headers['Range'] = f'bytes={offset}-'
+        with requests.get(
+            f'https://www.googleapis.com/drive/v3/files/{file_id}',
+            params={'alt': 'media', 'supportsAllDrives': 'true'},
+            headers=req_headers,
+            stream=True,
+            timeout=(30, 300),
+        ) as resp:
+            if resp.status_code not in (200, 206):
+                if attempt < 3 and resp.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(2 ** attempt)
+                    continue
+                resp.raise_for_status()
+            open_mode = 'ab' if resp.status_code == 206 else 'wb'
+            with part_path.open(open_mode) as fp:
+                for chunk in resp.iter_content(4 * 1024 * 1024):
+                    if chunk:
+                        fp.write(chunk)
+        if not expected_size or part_path.stat().st_size == expected_size:
+            break
+
+
+def _download_from_drive(
+    file_id: str,
+    drive_token: str,
+    dest: Path,
+    *,
+    expected_sha256: str | None = None,
+    workers: int | None = None,
+    parallel_min_bytes: int = DRIVE_PARALLEL_MIN_BYTES,
+    chunk_bytes: int = DRIVE_PARALLEL_CHUNK_BYTES,
+) -> Path:
     import requests
     if not file_id or not drive_token:
         raise ValueError('缺少 Drive file_id 或 token')
     dest.parent.mkdir(parents=True, exist_ok=True)
-    hdrs = {'Authorization': f'Bearer {drive_token}'}
-    meta_r = requests.get(
+    auth_headers = {'Authorization': f'Bearer {drive_token}'}
+    meta_resp = requests.get(
         f'https://www.googleapis.com/drive/v3/files/{file_id}',
         params={'fields': 'id,name,size', 'supportsAllDrives': 'true'},
-        headers=hdrs,
+        headers=auth_headers,
         timeout=20,
     )
-    meta_r.raise_for_status()
-    expected_size = int(meta_r.json().get('size') or 0)
+    meta_resp.raise_for_status()
+    expected_size = int(meta_resp.json().get('size') or 0)
 
     if dest.is_file() and (not expected_size or dest.stat().st_size == expected_size):
         if not expected_sha256 or _sha256_file(dest).lower() == expected_sha256.lower():
             return dest
 
-    part = dest.with_name(dest.name + '.part')
-    for attempt in range(4):
-        offset = part.stat().st_size if part.exists() else 0
-        req_hdrs = {**hdrs}
-        if offset > 0:
-            req_hdrs['Range'] = f'bytes={offset}-'
-        with requests.get(
-            f'https://www.googleapis.com/drive/v3/files/{file_id}',
-            params={'alt': 'media', 'supportsAllDrives': 'true'},
-            headers=req_hdrs,
-            stream=True,
-            timeout=(30, 300),
-        ) as r:
-            if r.status_code not in (200, 206):
-                if attempt < 3 and r.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(2 ** attempt)
-                    continue
-                r.raise_for_status()
-            mode = 'ab' if r.status_code == 206 else 'wb'
-            with part.open(mode) as fp:
-                for chunk in r.iter_content(4 * 1024 * 1024):
-                    if chunk:
-                        fp.write(chunk)
-        if not expected_size or part.stat().st_size == expected_size:
-            break
-    if expected_size and part.stat().st_size != expected_size:
-        raise RuntimeError(f'Drive 拉取大小不符（{part.stat().st_size} != {expected_size}）')
+    part_path = dest.with_name(dest.name + '.part')
+    worker_count = _resolve_drive_workers() if workers is None else max(1, min(DRIVE_PARALLEL_MAX_WORKERS, int(workers)))
+    if expected_size >= parallel_min_bytes and worker_count > 1:
+        try:
+            _download_drive_parallel_range(
+                file_id,
+                auth_headers,
+                part_path,
+                expected_size,
+                workers=worker_count,
+                chunk_bytes=chunk_bytes,
+            )
+        except Exception as exc:
+            print(f'Drawing Studio LLM: Drive 并发 Range 拉取回退单流模式 ({exc})', flush=True)
+            part_path.unlink(missing_ok=True)
+            _download_drive_sequential(file_id, auth_headers, part_path, expected_size)
+    else:
+        _download_drive_sequential(file_id, auth_headers, part_path, expected_size)
+
+    if expected_size and part_path.stat().st_size != expected_size:
+        raise RuntimeError(f'Drive 拉取大小不符（{part_path.stat().st_size} != {expected_size}）')
     if expected_sha256:
-        actual = _sha256_file(part)
+        actual = _sha256_file(part_path)
         if actual.lower() != expected_sha256.lower():
-            part.unlink(missing_ok=True)
+            part_path.unlink(missing_ok=True)
             raise RuntimeError(f'Drive 模型 SHA-256 校验失败: {actual[:16]} != {expected_sha256[:16]}')
-    part.replace(dest)
+    part_path.replace(dest)
     return dest
 
 
