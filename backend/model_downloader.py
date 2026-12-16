@@ -86,7 +86,7 @@ async def _iter_memoryview_slices(mv: memoryview, length: int, slice_size: int =
         pos = end
 
 COLAB_WORKER_SCRIPT = r'''
-import ctypes, gc, hashlib, ipaddress, json, mimetypes, os, re, signal, socket, sys, time
+import ctypes, gc, hashlib, ipaddress, json, mimetypes, os, queue, re, shutil, signal, socket, sys, threading, time
 from pathlib import Path
 from urllib.parse import urlsplit
 import requests
@@ -104,8 +104,8 @@ expected_sha256 = (cfg.get('expected_sha256') or '').lower()
 also_cache_gpu = bool(cfg.get('also_cache_gpu'))
 gpu_path_str = cfg.get('gpu_path') or ''
 skip_existing = bool(cfg.get('skip_existing', True))
-chunk_size = max(16 * 1024 * 1024, int(cfg.get('chunk_size') or 16 * 1024 * 1024))
-slice_size = 256 * 1024
+chunk_size = max(64 * 1024 * 1024, int(cfg.get('chunk_size') or 64 * 1024 * 1024))
+slice_size = 1024 * 1024
 
 stop_flag = False
 def _on_term(_sig, _frm):
@@ -170,13 +170,6 @@ def upstream_headers_for(target_url, offset=0):
         hdrs['Range'] = f'bytes={offset}-'
     return hdrs
 
-def _iter_mv(mv, length):
-    pos = 0
-    while pos < length:
-        end = min(pos + slice_size, length)
-        yield bytes(mv[pos:end])
-        pos = end
-
 def main():
     write_status(pid=os.getpid(), status='probing', downloaded_bytes=0, total_bytes=0, speed_bps=0)
     drive_sess = requests.Session()
@@ -235,8 +228,13 @@ def main():
     gpu_fp = None
     if gpu_dest:
         gpu_dest.parent.mkdir(parents=True, exist_ok=True)
-        gpu_part = gpu_dest.with_name(gpu_dest.name + '.dl.part')
-        gpu_fp = gpu_part.open('wb')
+        # Skip local GPU cache automatically when Colab scratch disk would dip below 8 GiB free.
+        free_disk = shutil.disk_usage(gpu_dest.parent).free
+        if total_bytes > 0 and free_disk < total_bytes + 8 * 1024 * 1024 * 1024:
+            gpu_dest = None
+        else:
+            gpu_part = gpu_dest.with_name(gpu_dest.name + '.dl.part')
+            gpu_fp = gpu_part.open('wb')
 
     sha = hashlib.sha256()
     offset = 0
@@ -246,101 +244,190 @@ def main():
     stage = bytearray(chunk_size)
     mv = memoryview(stage)
     filled = 0
+    produced_bytes = 0
+    upload_q = queue.Queue(maxsize=2)
+    abort_ev = threading.Event()
+    upload_err = []
 
+    def put_bytes(payload_bytes, is_final=False):
+        nonlocal offset, drive_row, last_emit
+        pos = 0
+        total_len = len(payload_bytes)
+        while pos < total_len:
+            if stop_flag or abort_ev.is_set():
+                raise InterruptedError('下载已取消')
+            slice_bytes = payload_bytes[pos:] if pos else payload_bytes
+            rem_len = len(slice_bytes)
+            if total_bytes > 0:
+                cr = f'bytes {offset}-{offset + rem_len - 1}/{total_bytes}'
+            elif is_final:
+                cr = f'bytes {offset}-{offset + rem_len - 1}/{offset + rem_len}'
+            else:
+                cr = f'bytes {offset}-{offset + rem_len - 1}/*'
+            committed = None
+            for attempt in range(4):
+                try:
+                    # Pass contiguous bytes so requests never emits Transfer-Encoding: chunked alongside Content-Length.
+                    pr = drive_req(
+                        'PUT',
+                        upload_url,
+                        data=slice_bytes,
+                        headers={'Content-Type': mime, 'Content-Range': cr, 'Content-Length': str(rem_len)},
+                    )
+                    if pr.status_code in (200, 201):
+                        drive_row = pr.json()
+                        offset += rem_len
+                        committed = rem_len
+                        break
+                    if pr.status_code == 308:
+                        rng = re.fullmatch(r'bytes=0-(\d+)', pr.headers.get('range', ''))
+                        prev = offset
+                        offset = int(rng.group(1)) + 1 if rng else offset + rem_len
+                        committed = max(0, offset - prev)
+                        break
+                    if pr.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                        time.sleep(2 ** attempt)
+                        continue
+                    pr.raise_for_status()
+                except requests.RequestException:
+                    if attempt >= 3 or stop_flag or abort_ev.is_set():
+                        raise
+                    time.sleep(2 ** attempt)
+                    qr = drive_req('PUT', upload_url, data=b'', headers={'Content-Range': f'bytes */{total_bytes or "*"}', 'Content-Length': '0'})
+                    if qr.status_code in (200, 201):
+                        drive_row = qr.json()
+                        offset = total_bytes or (offset + rem_len)
+                        committed = rem_len
+                        break
+                    if qr.status_code == 308:
+                        rng = re.fullmatch(r'bytes=0-(\d+)', qr.headers.get('range', ''))
+                        prev = offset
+                        confirmed = int(rng.group(1)) + 1 if rng else offset
+                        if confirmed > prev:
+                            offset = confirmed
+                            committed = confirmed - prev
+                            break
+            if committed is None or committed <= 0:
+                raise RuntimeError('Drive 上传分片无进展')
+            pos += committed
+            now_t = time.monotonic()
+            if now_t - last_emit >= 1.5 or is_final:
+                elapsed = max(0.1, now_t - started_at)
+                speed = int(offset / elapsed)
+                write_status(status='downloading', downloaded_bytes=offset, total_bytes=total_bytes, speed_bps=speed)
+                last_emit = now_t
+
+    def upload_worker():
+        try:
+            while True:
+                item = upload_q.get()
+                if item is None:
+                    break
+                payload_bytes, is_final = item
+                put_bytes(payload_bytes, is_final=is_final)
+                del payload_bytes
+        except BaseException as exc:
+            upload_err.append(exc)
+            abort_ev.set()
+
+    uploader_thread = None
     try:
-        stream_url = url
-        for _ in range(10):
-            _validate_colab_url(stream_url)
-            resp = up_sess.get(stream_url, headers=upstream_headers_for(stream_url), stream=True, allow_redirects=False, timeout=(30, 120))
-            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get('location'):
-                resp.close()
-                nxt = resp.headers['location']
-                if nxt.startswith('/'):
-                    sp = urlsplit(stream_url)
-                    nxt = f'{sp.scheme}://{sp.netloc}{nxt}'
-                stream_url = nxt
-                continue
-            break
+        def open_upstream(resume_offset=0):
+            cur = url
+            for _ in range(10):
+                _validate_colab_url(cur)
+                r = up_sess.get(cur, headers=upstream_headers_for(cur, offset=resume_offset), stream=True, allow_redirects=False, timeout=(30, 120))
+                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get('location'):
+                    r.close()
+                    nxt = r.headers['location']
+                    if nxt.startswith('/'):
+                        sp = urlsplit(cur)
+                        nxt = f'{sp.scheme}://{sp.netloc}{nxt}'
+                    cur = nxt
+                    continue
+                return r
+            raise RuntimeError('上游下载重定向次数过多')
 
+        resp = open_upstream(0)
         resp.raise_for_status()
         if not total_bytes:
             total_bytes = int(resp.headers.get('content-length') or 0)
         write_status(status='downloading', total_bytes=total_bytes, downloaded_bytes=0)
 
-        def put_chunk(length, is_final=False):
-            nonlocal offset, drive_row
-            if total_bytes > 0:
-                cr = f'bytes {offset}-{offset + length - 1}/{total_bytes}'
-            elif is_final:
-                cr = f'bytes {offset}-{offset + length - 1}/{offset + length}'
-            else:
-                cr = f'bytes {offset}-{offset + length - 1}/*'
-            for attempt in range(4):
-                pr = drive_req(
-                    'PUT',
-                    upload_url,
-                    data=_iter_mv(mv, length) if length else b'',
-                    headers={'Content-Type': mime, 'Content-Range': cr, 'Content-Length': str(length)},
-                )
-                if pr.status_code in (200, 201):
-                    drive_row = pr.json()
-                    offset += length
-                    return length
-                if pr.status_code == 308:
-                    rng = re.fullmatch(r'bytes=0-(\d+)', pr.headers.get('range', ''))
-                    prev = offset
-                    offset = int(rng.group(1)) + 1 if rng else offset + length
-                    return max(0, offset - prev)
-                if pr.status_code in (429, 500, 502, 503, 504) and attempt < 3:
-                    time.sleep(2 ** attempt)
-                    continue
-                pr.raise_for_status()
-            return 0
+        uploader_thread = threading.Thread(target=upload_worker, daemon=True)
+        uploader_thread.start()
 
-        with resp:
-            for piece in resp.iter_content(chunk_size=slice_size):
-                if stop_flag:
+        def enqueue_chunk(payload_bytes, is_final):
+            while True:
+                if upload_err:
+                    raise upload_err[0]
+                if stop_flag or abort_ev.is_set():
                     raise InterruptedError('下载已取消')
-                if not piece:
+                try:
+                    upload_q.put((payload_bytes, is_final), timeout=0.5)
+                    return
+                except queue.Full:
                     continue
-                if gpu_fp:
-                    gpu_fp.write(piece)
-                p_view = memoryview(piece)
-                p_pos = 0
-                p_len = len(piece)
-                while p_pos < p_len:
-                    take = min(chunk_size - filled, p_len - p_pos)
-                    mv[filled:filled + take] = p_view[p_pos:p_pos + take]
-                    filled += take
-                    p_pos += take
-                    if filled == chunk_size:
-                        is_exact_end = bool(total_bytes > 0 and offset + filled == total_bytes)
-                        committed = put_chunk(filled, is_final=is_exact_end)
-                        if committed > 0:
-                            sha.update(mv[:committed])
-                        if 0 <= committed < filled:
-                            rem = filled - committed
-                            stage[:rem] = stage[committed:filled]
-                            filled = rem
-                        else:
-                            filled = 0
-                        now_t = time.monotonic()
-                        if now_t - last_emit >= 1.5:
-                            elapsed = max(0.1, now_t - started_at)
-                            speed = int(offset / elapsed)
-                            write_status(status='downloading', downloaded_bytes=offset, total_bytes=total_bytes, speed_bps=speed)
-                            last_emit = now_t
-                p_view.release()
+
+        for stream_attempt in range(8):
+            try:
+                if resp is None:
+                    resp = open_upstream(produced_bytes)
+                    if produced_bytes > 0 and resp.status_code != 206:
+                        resp.close()
+                        raise RuntimeError(f'上游不支持断点续传（HTTP {resp.status_code}）')
+                    resp.raise_for_status()
+                with resp:
+                    for piece in resp.iter_content(chunk_size=slice_size):
+                        if upload_err:
+                            raise upload_err[0]
+                        if stop_flag or abort_ev.is_set():
+                            raise InterruptedError('下载已取消')
+                        if not piece:
+                            continue
+                        sha.update(piece)
+                        if gpu_fp:
+                            gpu_fp.write(piece)
+                        p_view = memoryview(piece)
+                        p_pos = 0
+                        p_len = len(piece)
+                        while p_pos < p_len:
+                            take = min(chunk_size - filled, p_len - p_pos)
+                            mv[filled:filled + take] = p_view[p_pos:p_pos + take]
+                            filled += take
+                            p_pos += take
+                            produced_bytes += take
+                            if filled == chunk_size:
+                                is_exact_end = bool(total_bytes > 0 and produced_bytes == total_bytes)
+                                enqueue_chunk(bytes(mv[:filled]), is_exact_end)
+                                filled = 0
+                        p_view.release()
+                resp = None
+                if total_bytes > 0 and produced_bytes < total_bytes:
+                    raise requests.exceptions.ChunkedEncodingError(
+                        f'Premature EOF: {produced_bytes}/{total_bytes} bytes'
+                    )
+                break
+            except requests.RequestException:
+                resp = None
+                if stop_flag or abort_ev.is_set() or upload_err or stream_attempt >= 7:
+                    raise
+                time.sleep(min(15.0, 2.0 * (stream_attempt + 1)))
 
         if stop_flag:
             raise InterruptedError('下载已取消')
 
         if filled > 0:
-            committed = put_chunk(filled, is_final=True)
-            if committed > 0:
-                sha.update(mv[:committed])
+            enqueue_chunk(bytes(mv[:filled]), True)
             filled = 0
-        elif drive_row is None:
+
+        upload_q.put(None)
+        uploader_thread.join()
+        uploader_thread = None
+        if upload_err:
+            raise upload_err[0]
+
+        if drive_row is None:
             fr = drive_req('PUT', upload_url, data=b'', headers={'Content-Range': f'bytes */{offset}', 'Content-Length': '0'})
             fr.raise_for_status()
             drive_row = fr.json()
@@ -388,6 +475,13 @@ def main():
             gpu_part.unlink(missing_ok=True)
         write_status(status='error', error=str(exc))
     finally:
+        abort_ev.set()
+        if uploader_thread is not None and uploader_thread.is_alive():
+            try:
+                upload_q.put_nowait(None)
+            except queue.Full:
+                pass
+            uploader_thread.join(timeout=5)
         mv.release()
         del stage
         drive_sess.close()
@@ -556,8 +650,9 @@ class DriveModelDownloader:
             raise ValueError('chunk_size must be a positive multiple of 256 KiB')
         self.chunk_size = resolved_chunk
 
+        colab_concurrency = max(1, min(8, int(os.environ.get('DRAWING_COLAB_CONCURRENCY') or 4)))
         self._server_sem = asyncio.Semaphore(2)
-        self._colab_sem = asyncio.Semaphore(1)
+        self._colab_sem = asyncio.Semaphore(colab_concurrency)
         self._tasks: dict[str, asyncio.Task] = {}
         self._cancels: dict[str, asyncio.Event] = {}
         self._secrets: dict[str, dict[str, str]] = {}
@@ -1432,7 +1527,7 @@ class DriveModelDownloader:
                 'also_cache_gpu': bool(job.get('also_cache_gpu') and scope == 'draw'),
                 'gpu_path': gpu_path,
                 'skip_existing': bool(job.get('skip_existing', True)),
-                'chunk_size': max(self.chunk_size, 16 * 1024 * 1024),
+                'chunk_size': max(self.chunk_size, 64 * 1024 * 1024),
             }
             cfg_b64 = base64.b64encode(json.dumps(worker_cfg).encode('utf-8')).decode('ascii')
             script_b64 = base64.b64encode(COLAB_WORKER_SCRIPT.encode('utf-8')).decode('ascii')
@@ -1448,7 +1543,7 @@ class DriveModelDownloader:
                 "p.stdin.close()\n"
                 "print('DS_DL_PID:' + str(p.pid), flush=True)\n"
             )
-            res = await rt.execute(launch_code, timeout=30)
+            res = await rt.execute(launch_code, timeout=45)
             if res.get('executionError'):
                 err = res['executionError']
                 raise AdapterError(f'Colab 下载进程启动失败：{err.get("value") or err.get("name")}')
@@ -1466,6 +1561,7 @@ class DriveModelDownloader:
                 "    with open(_p, 'r', encoding='utf-8') as f: _data = json.load(f)\n"
                 "print('DS_DL_STAT:' + json.dumps(_data, ensure_ascii=False))\n"
             )
+            poll_failures = 0
             while True:
                 if cancel_ev.is_set():
                     try:
@@ -1478,13 +1574,23 @@ class DriveModelDownloader:
                     self._update_job(job_id, status='cancelled', error='下载已取消', speed_bps=0, eta_seconds=None)
                     return
 
-                await asyncio.sleep(2.0)
-                st_res = await rt.execute(poll_code, timeout=20, activity=False)
+                await asyncio.sleep(3.0)
+                try:
+                    st_res = await rt.execute(poll_code, timeout=25, activity=False)
+                    poll_failures = 0
+                except Exception:
+                    poll_failures += 1
+                    if poll_failures >= 4:
+                        raise
+                    await asyncio.sleep(min(6.0, 1.5 * poll_failures))
+                    continue
                 st_line = next((ln for ln in (st_res.get('stdout') or '').splitlines() if ln.startswith('DS_DL_STAT:')), None)
                 if not st_line:
                     continue
                 info = json.loads(st_line[len('DS_DL_STAT:'):])
                 st = info.get('status')
+                if st in ('probing', 'downloading') and hasattr(rt, 'touch_activity'):
+                    rt.touch_activity(persist=False)
                 done = int(info.get('downloaded_bytes') or 0)
                 total = int(info.get('total_bytes') or 0)
                 speed = int(info.get('speed_bps') or 0)
