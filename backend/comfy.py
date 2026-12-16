@@ -20,25 +20,104 @@ log = logging.getLogger(__name__)
 PREFIX = 'DRAWING_RESULT:'
 COMFY = '/content/DrawingStudio/ComfyUI'
 ALLOWED_PORTS = (8188, 8189, 8190, 8191)
+# Colab's Tornado/Jupyter WebSocket server caps single frames at ~10 MiB.
+# raw_request + _run double-Base64-encode bodies (~1.78x), so bodies above 2 MiB
+# are staged/fetched in 2 MiB chunks (~3.56 MiB per WS frame) via Colab /tmp.
+CHUNKED_UPLOAD_THRESHOLD = 2 * 1024 * 1024
+CHUNKED_UPLOAD_PART_BYTES = 2 * 1024 * 1024
+CHUNKED_RESPONSE_THRESHOLD = 4 * 1024 * 1024
+CHUNKED_RESPONSE_PART_BYTES = 2 * 1024 * 1024
 
 
 class SyncPollTimeoutError(AdapterError):
     pass
 
 # Runs in the authenticated kernel. No HTTP port or public tunnel is opened.
+HTTP_STAGE_CHUNK_CODE = '''
+import base64 as _b64, json as _json, re as _re
+_d = _json.loads(_b64.b64decode(PAYLOAD))
+_sid = str(_d['id'])
+assert _re.fullmatch(r'[0-9a-f]{32}', _sid)
+_path = f'/tmp/drawing_req_{_sid}.bin'
+_chunk = _b64.b64decode(_d['chunk'])
+with open(_path, 'ab' if _d.get('append') else 'wb') as _f:
+    _f.write(_chunk)
+print('DRAWING_RESULT:' + _json.dumps({'written': len(_chunk)}))
+'''
+
+HTTP_READ_CHUNK_CODE = '''
+import base64 as _b64, json as _json, os as _os, re as _re
+_d = _json.loads(_b64.b64decode(PAYLOAD))
+_rid = str(_d['id'])
+assert _re.fullmatch(r'[0-9a-f]{32}', _rid)
+_path = f'/tmp/drawing_resp_{_rid}.bin'
+_offset = int(_d['offset'])
+_size = int(_d['size'])
+with open(_path, 'rb') as _f:
+    _f.seek(_offset)
+    _chunk = _f.read(_size)
+if _d.get('cleanup'):
+    try:
+        _os.unlink(_path)
+    except FileNotFoundError:
+        pass
+print('DRAWING_RESULT:' + _json.dumps({'chunk': _b64.b64encode(_chunk).decode(), 'eof': len(_chunk) < _size}))
+'''
+
+HTTP_CLEANUP_TEMP_CODE = '''
+import base64 as _b64, json as _json, os as _os, re as _re
+_d = _json.loads(_b64.b64decode(PAYLOAD))
+_kind = _d['kind']
+assert _kind in ('req', 'resp')
+_tid = str(_d['id'])
+assert _re.fullmatch(r'[0-9a-f]{32}', _tid)
+try:
+    _os.unlink(f'/tmp/drawing_{_kind}_{_tid}.bin')
+except FileNotFoundError:
+    pass
+print('DRAWING_RESULT:' + _json.dumps({'ok': True}))
+'''
+
 HTTP_CODE = '''
-import base64 as _b64, json as _json, requests as _requests
+import base64 as _b64, json as _json, os as _os, re as _re, uuid as _uuid, requests as _requests
 _d = _json.loads(_b64.b64decode(PAYLOAD))
 _p = int(_d.get('port') or 8188)
 assert 8188 <= _p <= 8191
 _u = f'http://127.0.0.1:{_p}/' + _d['path'].lstrip('/')
 _h = _d.get('headers') or {}
-_r = _requests.request(_d['method'], _u, params=_d.get('params'), json=_d.get('json'),
-    data=_b64.b64decode(_d['data']) if _d.get('data') is not None else None,
-    headers=_h, timeout=_d['timeout'], allow_redirects=False)
-print('DRAWING_RESULT:' + _json.dumps({'status': _r.status_code,
-    'headers': {k:v for k,v in _r.headers.items() if k.lower() in ('content-type','content-disposition','cache-control','etag','last-modified','location')},
-    'body': _b64.b64encode(_r.content).decode()}))
+_req_file = _d.get('data_file')
+_req_path = None
+if _req_file is not None:
+    _req_file = str(_req_file)
+    assert _re.fullmatch(r'[0-9a-f]{32}', _req_file)
+    _req_path = f'/tmp/drawing_req_{_req_file}.bin'
+try:
+    if _req_path is not None:
+        with open(_req_path, 'rb') as _rf:
+            _r = _requests.request(_d['method'], _u, params=_d.get('params'), json=_d.get('json'),
+                data=_rf, headers=_h, timeout=_d['timeout'], allow_redirects=False)
+    else:
+        _r = _requests.request(_d['method'], _u, params=_d.get('params'), json=_d.get('json'),
+            data=_b64.b64decode(_d['data']) if _d.get('data') is not None else None,
+            headers=_h, timeout=_d['timeout'], allow_redirects=False)
+finally:
+    if _req_path is not None:
+        try:
+            _os.unlink(_req_path)
+        except FileNotFoundError:
+            pass
+_hdrs = {k:v for k,v in _r.headers.items() if k.lower() in ('content-type','content-disposition','cache-control','etag','last-modified','location')}
+_resp_limit = int(_d.get('response_chunk_threshold') or 0)
+if _resp_limit > 0 and len(_r.content) > _resp_limit:
+    _rid = _uuid.uuid4().hex
+    _resp_path = f'/tmp/drawing_resp_{_rid}.bin'
+    with open(_resp_path, 'wb') as _wf:
+        _wf.write(_r.content)
+    print('DRAWING_RESULT:' + _json.dumps({'status': _r.status_code, 'headers': _hdrs,
+        'body_file': _rid, 'body_size': len(_r.content)}))
+else:
+    print('DRAWING_RESULT:' + _json.dumps({'status': _r.status_code, 'headers': _hdrs,
+        'body': _b64.b64encode(_r.content).decode()}))
 '''
 
 WS_INIT = '''
@@ -667,6 +746,66 @@ class Comfy:
             raise AdapterError('ComfyUI代理路径无效')
         return path.lstrip('/')
 
+    def _touch_runtime(self):
+        touch = getattr(self.runtime, 'touch_activity', None)
+        if callable(touch):
+            touch(persist=False)
+
+    async def _cleanup_temp_file(self, kind: str, temp_id: str):
+        try:
+            await self._run(HTTP_CLEANUP_TEMP_CODE, {'kind': kind, 'id': temp_id}, timeout=15, interrupt_on_timeout=False)
+        except Exception:
+            pass
+
+    async def _stage_request_body(self, payload_bytes: bytes) -> str:
+        stage_id = uuid.uuid4().hex
+        part = CHUNKED_UPLOAD_PART_BYTES
+        try:
+            for offset in range(0, len(payload_bytes), part):
+                chunk = payload_bytes[offset:offset + part]
+                self._touch_runtime()
+                res = await self._run(
+                    HTTP_STAGE_CHUNK_CODE,
+                    {'id': stage_id, 'chunk': base64.b64encode(chunk).decode(), 'append': offset > 0},
+                    timeout=60,
+                )
+                if int(res.get('written') or 0) != len(chunk):
+                    raise AdapterError('GPU侧分片上传长度校验失败')
+            return stage_id
+        except BaseException:
+            await self._cleanup_temp_file('req', stage_id)
+            raise
+
+    async def _read_staged_response(self, response_id: str, expected_size: int) -> bytes:
+        part = CHUNKED_RESPONSE_PART_BYTES
+        chunks = []
+        offset = 0
+        cleaned = False
+        try:
+            while True:
+                self._touch_runtime()
+                is_final = expected_size > 0 and (offset + part) >= expected_size
+                res = await self._run(
+                    HTTP_READ_CHUNK_CODE,
+                    {'id': response_id, 'offset': offset, 'size': part, 'cleanup': is_final},
+                    timeout=60,
+                )
+                if is_final:
+                    cleaned = True
+                raw = base64.b64decode(res.get('chunk') or '')
+                if raw:
+                    chunks.append(raw)
+                    offset += len(raw)
+                if res.get('eof') or is_final or not raw:
+                    break
+            assembled = b''.join(chunks)
+            if expected_size > 0 and len(assembled) != expected_size:
+                raise AdapterError('GPU侧分片下载长度校验失败')
+            return assembled
+        finally:
+            if not cleaned:
+                await self._cleanup_temp_file('resp', response_id)
+
     async def raw_request(self, method, path, json=None, data=None, params=None, headers=None, timeout=120, files=None, port=8188):
         headers = dict(headers or {})
         if files:
@@ -680,10 +819,38 @@ class Comfy:
             headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
         if isinstance(data, str):
             data = data.encode()
-        result = await self._run(HTTP_CODE, {'port': self._port(port), 'method': method.upper(), 'path': self._path(path), 'json': json,
-            'data': base64.b64encode(data).decode() if data is not None else None,
-            'params': params, 'headers': headers, 'timeout': timeout}, timeout=timeout + 30)
-        result['body'] = base64.b64decode(result['body'])
+        payload = {
+            'port': self._port(port),
+            'method': method.upper(),
+            'path': self._path(path),
+            'json': json,
+            'data': None,
+            'params': params,
+            'headers': headers,
+            'timeout': timeout,
+            'response_chunk_threshold': CHUNKED_RESPONSE_THRESHOLD,
+        }
+        stage_id = None
+        if data is not None and len(data) > CHUNKED_UPLOAD_THRESHOLD:
+            stage_id = await self._stage_request_body(data)
+            payload['data_file'] = stage_id
+        elif data is not None:
+            payload['data'] = base64.b64encode(data).decode()
+        try:
+            result = await self._run(HTTP_CODE, payload, timeout=timeout + 30)
+        except BaseException:
+            if stage_id is not None:
+                await self._cleanup_temp_file('req', stage_id)
+            raise
+        if result.get('body_file'):
+            result['body'] = await self._read_staged_response(
+                str(result['body_file']),
+                int(result.get('body_size') or 0),
+            )
+            result.pop('body_file', None)
+            result.pop('body_size', None)
+        else:
+            result['body'] = base64.b64decode(result['body'])
         return result
 
     async def request(self, method, path, json=None, data=None, **kwargs):
