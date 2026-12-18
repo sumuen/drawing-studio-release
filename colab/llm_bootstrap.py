@@ -148,7 +148,9 @@ def build_ninfer_argv(
         return argv
 
     raw_kv = str(cfg.get('kv_cache_type') or 'int8').strip().lower()
-    kv_dtype = raw_kv if raw_kv in {'int8', 'fp8', 'nvfp4', 'f16'} else 'int8'
+    if raw_kv == 'f16':
+        raw_kv = 'bf16'
+    kv_dtype = raw_kv if raw_kv in {'int8', 'fp8', 'nvfp4', 'bf16'} else 'int8'
     draft_tokens = max(1, min(16, int(cfg.get('draft_tokens') or 6)))
     draft_min_p = float(cfg.get('draft_min_p') if cfg.get('draft_min_p') is not None else 0.6)
     expert_residency = str(cfg.get('expert_residency') or 'host').strip() or 'host'

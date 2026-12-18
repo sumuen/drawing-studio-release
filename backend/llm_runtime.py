@@ -700,8 +700,8 @@ def normalize_llm_config(patch: dict | None = None, base: dict | None = None) ->
     merged['ctx_size'] = ctx_size
 
     kv_type = str(merged.get('kv_cache_type') or 'q8_0').strip().lower()
-    if kv_type not in {'f16', 'q8_0', 'q4_0', 'int8', 'fp8', 'nvfp4'}:
-        raise ValueError('kv_cache_type 仅支持 f16、q8_0、q4_0、int8、fp8 或 nvfp4')
+    if kv_type not in {'f16', 'bf16', 'q8_0', 'q4_0', 'int8', 'fp8', 'nvfp4'}:
+        raise ValueError('kv_cache_type 仅支持 f16、bf16、q8_0、q4_0、int8、fp8 或 nvfp4')
     merged['kv_cache_type'] = kv_type
 
     try:
