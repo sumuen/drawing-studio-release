@@ -1004,6 +1004,17 @@ async def llm_runtime_logs(lines: int = 120):
     return {'logs': st.get('logs', []), 'server_log': server_log}
 
 
+@app.get('/api/llm/metrics')
+async def llm_runtime_metrics():
+    rt = _get_llm_runtime()
+    try:
+        status_code, resp_headers, raw_bytes = await rt.proxy_http('GET', '/metrics', timeout=15.0)
+        media = (resp_headers.get('content-type') or 'text/plain; version=0.0.4; charset=utf-8').split(';')[0].strip() or 'text/plain'
+        return Response(content=raw_bytes, status_code=status_code, media_type=media)
+    except AdapterError as exc:
+        return _llm_api_error(str(exc), code='llm_metrics_error', status=503)
+
+
 @app.patch('/api/llm/config')
 async def update_llm_config(request: Request):
     body = await request.json()
