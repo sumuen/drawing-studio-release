@@ -421,7 +421,8 @@ else:
 if globals().get('PAYLOAD_ZLIB'):
     _raw_spec = _zlib.decompress(_raw_spec)
 _d = _json.loads(_raw_spec)
-_u = 'http://127.0.0.1:18080/' + _d['path'].lstrip('/')
+_port = int(_d.get('port') or 18080)
+_u = f'http://127.0.0.1:{_port}/' + _d['path'].lstrip('/')
 _r = _requests.request(
     _d['method'],
     _u,
@@ -455,7 +456,8 @@ else:
 if globals().get('PAYLOAD_ZLIB'):
     _raw_spec = _zlib.decompress(_raw_spec)
 _d = _json.loads(_raw_spec)
-_u = 'http://127.0.0.1:18080/' + _d['path'].lstrip('/')
+_port = int(_d.get('port') or 18080)
+_u = f'http://127.0.0.1:{_port}/' + _d['path'].lstrip('/')
 with _requests.request(
     _d['method'],
     _u,
@@ -1640,17 +1642,18 @@ class LlmRuntime:
                             await self._event('disconnected', 'Colab LLM 运行时已回收或释放')
                     else:
                         self._proxy(matched)
-                        if self.handle.get('state') in {'ready', 'disconnected', 'error'} and not self.kernel_lock.locked() and time.monotonic() - self._health_checked > 30:
+                        if self.handle.get('state') in {'ready', 'disconnected', 'error'} and not self.kernel_lock.locked() and self._active_requests == 0 and time.monotonic() - self._health_checked > 30:
                             self._health_checked = time.monotonic()
                             try:
+                                _port = self._upstream_port()
                                 code = (
                                     "import requests,json,subprocess\n"
                                     "_ok=False;_models=[]\n"
                                     "try:\n"
-                                    " _r=requests.get('http://127.0.0.1:18080/health',timeout=4)\n"
+                                    f" _r=requests.get('http://127.0.0.1:{_port}/health',timeout=4)\n"
                                     " _ok=(_r.status_code==200)\n"
                                     " if _ok:\n"
-                                    "  _mr=requests.get('http://127.0.0.1:18080/v1/models',timeout=4)\n"
+                                    f"  _mr=requests.get('http://127.0.0.1:{_port}/v1/models',timeout=4)\n"
                                     "  if _mr.status_code==200: _models=[m.get('id') for m in (_mr.json().get('data') or []) if m.get('id')]\n"
                                     "except Exception: pass\n"
                                     "print('LLM_HEALTH:'+json.dumps({'ok':_ok,'models':_models,'memory':subprocess.getoutput('nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits')}))"
@@ -2262,6 +2265,14 @@ class LlmRuntime:
         )
         return code, remote_path
 
+    def _upstream_port(self) -> int:
+        raw = self.handle.get('port')
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            return 18080
+        return port if 1 <= port <= 65535 else 18080
+
     async def proxy_http(self, method: str, path: str, *, payload: dict | None = None, query: dict | None = None, headers: dict | None = None, timeout: float = 300.0) -> tuple[int, dict, bytes]:
         if self.handle.get('state') != 'ready':
             raise AdapterError('大模型服务未就绪，请先在「大模型」页启动 GPU')
@@ -2273,6 +2284,7 @@ class LlmRuntime:
             spec = {
                 'method': str(method or 'GET').upper(),
                 'path': path,
+                'port': self._upstream_port(),
                 'params': query,
                 'json': payload,
                 'headers': headers or {},
@@ -2368,6 +2380,7 @@ class LlmRuntime:
         spec = {
             'method': str(method or 'POST').upper(),
             'path': path,
+            'port': self._upstream_port(),
             'json': payload,
             'headers': headers or {},
             'timeout': float(timeout),

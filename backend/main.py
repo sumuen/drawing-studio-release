@@ -1982,6 +1982,17 @@ def _is_qwen4_llm(cfg: dict, handle: dict, model_id: str | None = None) -> bool:
     return any('qwen4' in str(val or '').lower() for val in candidates)
 
 
+def _is_muse_glimmer_llm(cfg: dict, handle: dict, model_id: str | None = None) -> bool:
+    candidates = (
+        model_id,
+        cfg.get('preset_id'),
+        cfg.get('filename'),
+        cfg.get('model_alias'),
+        handle.get('model_alias'),
+    )
+    return any('muse' in str(val or '').lower() and 'glimmer' in str(val or '').lower() for val in candidates)
+
+
 def _enrich_llm_model_item(item: dict, cfg: dict, handle: dict) -> dict:
     out = dict(item or {})
     mid = str(out.get('id') or handle.get('model_alias') or cfg.get('model_alias') or '').strip()
@@ -1995,12 +2006,17 @@ def _enrich_llm_model_item(item: dict, cfg: dict, handle: dict) -> dict:
     engine = str(handle.get('engine') or cfg.get('engine') or 'llama_cpp')
     enable_vision = bool(cfg.get('enable_vision'))
     enable_thinking = bool(cfg.get('enable_thinking', True))
-    ctx_size = int(cfg.get('ctx_size') or 32768)
+    ctx_size = int(handle.get('ctx_size') or cfg.get('ctx_size') or 32768)
     is_qwen4 = _is_qwen4_llm(cfg, handle, mid)
+    is_muse = _is_muse_glimmer_llm(cfg, handle, mid)
 
     if not enable_thinking:
         supported_efforts = ['off']
         default_effort = 'off'
+    elif is_muse:
+        supported_efforts = ['low', 'medium', 'high', 'xhigh']
+        raw_def = str(cfg.get('reasoning_effort') or 'xhigh').strip().lower()
+        default_effort = raw_def if raw_def in supported_efforts else 'xhigh'
     elif is_qwen4 or engine == 'ninfer':
         supported_efforts = ['off', 'low', 'high']
         raw_def = str(cfg.get('reasoning_effort') or 'high').strip().lower()
@@ -2182,6 +2198,7 @@ def _normalize_llm_proxy_payload(target_path: str, body: dict, cfg: dict, handle
     enable_thinking = bool(cfg.get('enable_thinking', True))
     engine = str(handle.get('engine') or cfg.get('engine') or 'llama_cpp')
     is_qwen4 = _is_qwen4_llm(cfg, handle, str(norm.get('model') or active_alias or ''))
+    is_muse = _is_muse_glimmer_llm(cfg, handle, str(norm.get('model') or active_alias or ''))
 
     def _normalize_effort(val):
         if not isinstance(val, str):
@@ -2189,6 +2206,8 @@ def _normalize_llm_proxy_payload(target_path: str, body: dict, cfg: dict, handle
         raw = val.strip().lower()
         if not enable_thinking:
             return 'none' if raw == 'none' else 'off'
+        if is_muse:
+            return raw if raw in {'low', 'medium', 'high', 'xhigh'} else ('medium' if raw in {'med', 'default', 'auto'} else 'low' if raw in {'minimal', 'off', 'none'} else 'xhigh')
         if is_qwen4 or engine == 'ninfer':
             if raw in {'medium', 'med', 'default', 'auto', 'xhigh', 'max'}:
                 return 'high'
