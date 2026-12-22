@@ -1966,7 +1966,7 @@ class LlmRuntime:
             except RuntimeError:
                 pass
 
-    async def _close_proxy_pool(self):
+    async def _close_proxy_pool(self, *, delete_remote: bool = False):
         prewarm = self._prewarm_task
         self._prewarm_task = None
         if prewarm and not prewarm.done():
@@ -1974,6 +1974,10 @@ class LlmRuntime:
             await asyncio.gather(prewarm, return_exceptions=True)
         async with self._proxy_pool_lock:
             idle = list(self._proxy_idle)
+            remote_kids = [
+                kid for kid in self._proxy_all
+                if kid and kid != self._control_kernel_id
+            ]
             self._proxy_idle.clear()
             self._proxy_all.clear()
         for s in idle:
@@ -1981,6 +1985,33 @@ class LlmRuntime:
         client = self._proxy_http_client
         self._proxy_http_client = None
         self._proxy_http_loop = None
+        if delete_remote and remote_kids:
+            url = self.handle.get('proxy_url')
+            token = self.handle.get('proxy_token')
+            if url and token:
+                del_client = client if (client is not None and not getattr(client, 'is_closed', False)) else None
+                own_del_client = del_client is None
+                if own_del_client:
+                    del_client = httpx.AsyncClient(timeout=5.0)
+                params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
+                headers = {'X-Colab-Client-Agent': 'colab-cli', 'X-Colab-Runtime-Proxy-Token': token}
+                try:
+                    for kid in remote_kids:
+                        try:
+                            await del_client.delete(
+                                url + '/api/kernels/' + quote(str(kid), safe=''),
+                                params=params,
+                                headers=headers,
+                                timeout=5.0,
+                            )
+                        except Exception:
+                            pass
+                finally:
+                    if own_del_client:
+                        try:
+                            await del_client.aclose()
+                        except Exception:
+                            pass
         if client is not None and not getattr(client, 'is_closed', False):
             try:
                 await client.aclose()
@@ -2273,7 +2304,7 @@ class LlmRuntime:
             return 18080
         return port if 1 <= port <= 65535 else 18080
 
-    async def proxy_http(self, method: str, path: str, *, payload: dict | None = None, query: dict | None = None, headers: dict | None = None, timeout: float = 300.0) -> tuple[int, dict, bytes]:
+    async def proxy_http(self, method: str, path: str, *, payload: dict | None = None, query: dict | None = None, headers: dict | None = None, timeout: float = 300.0, port: int | None = None) -> tuple[int, dict, bytes]:
         if self.handle.get('state') != 'ready':
             raise AdapterError('大模型服务未就绪，请先在「大模型」页启动 GPU')
         self.touch_activity()
@@ -2281,10 +2312,11 @@ class LlmRuntime:
         self._request_count += 1
         try:
             url, token = await self._connection()
+            target_port = int(port) if port is not None else self._upstream_port()
             spec = {
                 'method': str(method or 'GET').upper(),
                 'path': path,
-                'port': self._upstream_port(),
+                'port': target_port,
                 'params': query,
                 'json': payload,
                 'headers': headers or {},

@@ -23,6 +23,12 @@ LOG_FILE = LLM_ROOT / 'llama-server.log'
 NINFER_LOG_FILE = LLM_ROOT / 'ninfer-serve.log'
 FRPC_LOG_FILE = LLM_ROOT / 'frpc-llm.log'
 LLM_PORT = 18080
+ASR_PORT = 8782
+ASR_PKGS_DIR = LLM_ROOT / 'asr_pkgs'
+ASR_SERVER_SCRIPT = LLM_ROOT / 'asr_server.py'
+ASR_STATE_FILE = LLM_ROOT / 'asr_process.json'
+ASR_LOG_FILE = LLM_ROOT / 'asr-server.log'
+ASR_DEFAULT_MODEL = 'Qwen/Qwen3-ASR-0.6B'
 PINNED_LLAMA_TAG = 'b12948'
 
 NINFER_SM89_TAG = 'rtx4090-v0.1.17'
@@ -267,7 +273,41 @@ def _kill_frpc_pid(pid: int):
         pass
 
 
+def _kill_asr_pid(pid: int):
+    if not pid or not _alive(pid):
+        return
+    try:
+        cmd = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except OSError:
+        return
+    if b'asr_server.py' not in cmd:
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        for _ in range(20):
+            if not _alive(pid):
+                return
+            time.sleep(0.1)
+        if _alive(pid):
+            os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _stop_asr():
+    if not ASR_STATE_FILE.exists():
+        return
+    try:
+        asr_state = json.loads(ASR_STATE_FILE.read_text(encoding='utf-8'))
+    except Exception:
+        return
+    asr_pid = asr_state.get('pid')
+    if isinstance(asr_pid, int):
+        _kill_asr_pid(asr_pid)
+
+
 def _stop():
+    _stop_asr()
     if not STATE_FILE.exists():
         return
     try:
@@ -988,6 +1028,340 @@ def _start(argv: list[str], *, alias: str, model_path: Path, engine: str = 'llam
     raise RuntimeError(f'{engine} 启动超时（{int(wait_timeout)}s）；日志 {log_path}')
 
 
+ASR_SERVER_SOURCE = '''#!/usr/bin/env python3
+"""Loopback-only Qwen3-ASR-0.6B HTTP daemon on 127.0.0.1:8782 for Drawing Studio / Raft Voice."""
+from __future__ import annotations
+
+import base64
+import inspect
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+os.environ["USE_TF"] = "0"
+os.environ["TRANSFORMERS_NO_TF"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+ASR_PKGS = "/content/DrawingStudioLLM/asr_pkgs"
+if ASR_PKGS not in sys.path:
+    sys.path.insert(0, ASR_PKGS)
+
+ASR_ROOT = Path("/content/DrawingStudioLLM")
+ASR_STATE_FILE = ASR_ROOT / "asr_process.json"
+ASR_HOST = "127.0.0.1"
+ASR_PORT = int(os.environ.get("ASR_PORT") or "8782")
+ASR_MODEL_ID = os.environ.get("ASR_MODEL_ID") or "Qwen/Qwen3-ASR-0.6B"
+MIN_CUDA_FREE_MIB = int(os.environ.get("ASR_MIN_CUDA_FREE_MIB") or "2200")
+
+STARTED_AT = time.time()
+INFER_LOCK = threading.Lock()
+MODEL = None
+ACTIVE_DEVICE = "pending"
+SUPPORTS_CONTEXT = False
+READY = False
+LOAD_ERROR: str | None = None
+LOAD_SECONDS: float | None = None
+REQ_COUNT = 0
+
+
+def _write_state(status: str) -> None:
+    try:
+        ASR_ROOT.mkdir(parents=True, exist_ok=True)
+        ASR_STATE_FILE.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": ASR_PORT,
+                    "model": ASR_MODEL_ID,
+                    "device": ACTIVE_DEVICE,
+                    "status": status,
+                    "started_at": STARTED_AT,
+                    "load_seconds": LOAD_SECONDS,
+                    "error": LOAD_ERROR,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _select_device() -> str:
+    import torch
+
+    if not torch.cuda.is_available():
+        return "cpu"
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info(0)
+        free_mib = free_bytes // (1024 * 1024)
+        if free_mib >= MIN_CUDA_FREE_MIB:
+            return "cuda:0"
+        print(
+            f"[asr_server] Free GPU VRAM {free_mib} MiB < {MIN_CUDA_FREE_MIB} MiB; falling back to CPU RAM",
+            flush=True,
+        )
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _load_worker() -> None:
+    global MODEL, ACTIVE_DEVICE, SUPPORTS_CONTEXT, READY, LOAD_ERROR, LOAD_SECONDS
+    try:
+        import numpy as np
+        import torch
+        from qwen_asr import Qwen3ASRModel
+
+        t0 = time.monotonic()
+        target_device = _select_device()
+        ACTIVE_DEVICE = target_device
+        if target_device == "cpu":
+            torch.set_num_threads(max(4, (os.cpu_count() or 8) - 2))
+        print(f"[asr_server] Loading {ASR_MODEL_ID} on {target_device} (bfloat16)...", flush=True)
+        loaded = Qwen3ASRModel.from_pretrained(
+            ASR_MODEL_ID,
+            dtype=torch.bfloat16,
+            device_map=target_device,
+            max_inference_batch_size=4,
+            max_new_tokens=256,
+        )
+        sig_params = inspect.signature(loaded.transcribe).parameters
+        SUPPORTS_CONTEXT = "context" in sig_params
+        with INFER_LOCK, torch.inference_mode():
+            _ = loaded.transcribe(audio=(np.zeros(8000, dtype=np.float32), 16000), language=None)
+        if target_device.startswith("cuda"):
+            torch.cuda.empty_cache()
+        MODEL = loaded
+        LOAD_SECONDS = round(time.monotonic() - t0, 2)
+        READY = True
+        _write_state("ready")
+        vram = subprocess.getoutput("nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader").strip()
+        print(
+            f"[asr_server] Ready on {target_device} in {LOAD_SECONDS}s "
+            f"(supports_context={SUPPORTS_CONTEXT}, vram={vram})",
+            flush=True,
+        )
+    except BaseException as exc:
+        LOAD_ERROR = f"{type(exc).__name__}: {exc}"
+        _write_state("error")
+        print(f"[asr_server] Failed to load model: {LOAD_ERROR}", file=sys.stderr, flush=True)
+
+
+class AsrHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:
+        return
+
+    def _send_json(self, code: int, body: dict) -> None:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        if self.path.split("?", 1)[0] in ("/health", "/"):
+            code = 200 if READY else 503
+            self._send_json(
+                code,
+                {
+                    "ok": READY,
+                    "status": "ready" if READY else ("error" if LOAD_ERROR else "loading"),
+                    "model": ASR_MODEL_ID,
+                    "device": ACTIVE_DEVICE,
+                    "pid": os.getpid(),
+                    "port": ASR_PORT,
+                    "load_seconds": LOAD_SECONDS,
+                    "uptime_s": round(time.time() - STARTED_AT, 1),
+                    "requests": REQ_COUNT,
+                    "supports_context": SUPPORTS_CONTEXT,
+                    "error": LOAD_ERROR,
+                },
+            )
+            return
+        self._send_json(404, {"ok": False, "error": "not_found"})
+
+    def do_POST(self) -> None:
+        global REQ_COUNT
+        path = self.path.split("?", 1)[0]
+        if path != "/transcribe":
+            self._send_json(404, {"ok": False, "error": "not_found"})
+            return
+        if not READY or MODEL is None:
+            self._send_json(
+                503,
+                {
+                    "ok": False,
+                    "error": LOAD_ERROR or "asr_model_loading",
+                    "status": "error" if LOAD_ERROR else "loading",
+                },
+            )
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            self._send_json(400, {"ok": False, "error": f"invalid_json: {exc}"})
+            return
+
+        pcm_b64 = payload.get("pcm_b64") or ""
+        try:
+            sample_rate = int(payload.get("sample_rate") or 16000)
+        except (TypeError, ValueError):
+            sample_rate = 16000
+        sample_rate = max(8000, min(48000, sample_rate))
+        language = payload.get("language")
+        language = language.strip() or None if isinstance(language, str) else None
+        context_hint = payload.get("context")
+        context_hint = context_hint.strip() or None if isinstance(context_hint, str) else None
+
+        try:
+            pcm_bytes = base64.b64decode(pcm_b64) if pcm_b64 else b""
+        except Exception as exc:
+            self._send_json(400, {"ok": False, "error": f"invalid_base64: {exc}"})
+            return
+
+        if len(pcm_bytes) % 2 == 1:
+            pcm_bytes = pcm_bytes[:-1]
+        if len(pcm_bytes) < 640:
+            self._send_json(
+                200,
+                {"ok": True, "text": "", "language": "", "duration_s": 0.0, "infer_ms": 0},
+            )
+            return
+
+        import numpy as np
+        import torch
+
+        pcm_i16 = np.frombuffer(pcm_bytes, dtype="<i2")
+        waveform = pcm_i16.astype(np.float32) / 32768.0
+        duration_s = round(len(waveform) / float(sample_rate), 3)
+
+        t0 = time.monotonic()
+        try:
+            kwargs = {"audio": (waveform, sample_rate), "language": language}
+            if SUPPORTS_CONTEXT and context_hint:
+                kwargs["context"] = context_hint
+            with INFER_LOCK, torch.inference_mode():
+                outputs = MODEL.transcribe(**kwargs)
+            infer_ms = round((time.monotonic() - t0) * 1000)
+            REQ_COUNT += 1
+            first = outputs[0] if outputs else None
+            transcript = (getattr(first, "text", "") or "").strip()
+            detected_lang = (getattr(first, "language", "") or "").strip()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "text": transcript,
+                    "language": detected_lang,
+                    "duration_s": duration_s,
+                    "infer_ms": infer_ms,
+                },
+            )
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
+def main() -> None:
+    _write_state("loading")
+    server = ThreadingHTTPServer((ASR_HOST, ASR_PORT), AsrHandler)
+    server.daemon_threads = True
+
+    def _shutdown(signum, frame):
+        _write_state("stopped")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    loader = threading.Thread(target=_load_worker, name="asr-loader", daemon=True)
+    loader.start()
+    print(f"[asr_server] Listening on http://{ASR_HOST}:{ASR_PORT} (pid={os.getpid()})", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def ensure_asr_pkgs() -> Path:
+    ASR_PKGS_DIR.mkdir(parents=True, exist_ok=True)
+    required_dirs = ('qwen_asr', 'transformers', 'huggingface_hub', 'tokenizers', 'soynlp')
+    if all((ASR_PKGS_DIR / d).is_dir() for d in required_dirs) and (ASR_PKGS_DIR / 'nagisa').is_dir():
+        return ASR_PKGS_DIR
+
+    print('Drawing Studio ASR: 准备隔离 Python 依赖目录 (qwen-asr 0.0.6)...', flush=True)
+    subprocess.run(
+        [
+            sys.executable, '-m', 'pip', 'install', '-q', '--upgrade', '--no-deps',
+            '--target', str(ASR_PKGS_DIR),
+            'qwen-asr==0.0.6',
+            'qwen-omni-utils',
+            'transformers==4.57.6',
+            'huggingface-hub==0.36.0',
+            'tokenizers',
+            'soynlp',
+        ],
+        check=True,
+    )
+    nagisa_dir = ASR_PKGS_DIR / 'nagisa'
+    if not nagisa_dir.is_dir():
+        nagisa_dir.mkdir(parents=True, exist_ok=True)
+        (nagisa_dir / '__init__.py').write_text('Tagging = object\n', encoding='utf-8')
+    return ASR_PKGS_DIR
+
+
+def ensure_asr_server(cfg: dict | None = None) -> dict | None:
+    conf = cfg if isinstance(cfg, dict) else {}
+    if conf.get('enable_asr') is False:
+        return None
+    try:
+        ensure_asr_pkgs()
+        _stop_asr()
+        ASR_SERVER_SCRIPT.write_text(ASR_SERVER_SOURCE, encoding='utf-8')
+        ASR_SERVER_SCRIPT.chmod(0o755)
+        env = os.environ.copy()
+        env['ASR_PORT'] = str(ASR_PORT)
+        env['ASR_MODEL_ID'] = str(conf.get('asr_model_id') or ASR_DEFAULT_MODEL)
+        if conf.get('hf_endpoint') and str(conf['hf_endpoint']).strip():
+            env['HF_ENDPOINT'] = str(conf['hf_endpoint']).strip().rstrip('/')
+        if conf.get('hf_token') and str(conf['hf_token']).strip():
+            env['HF_TOKEN'] = str(conf['hf_token']).strip()
+        log_fp = open(ASR_LOG_FILE, 'wb', buffering=0)
+        proc = subprocess.Popen(
+            [sys.executable, str(ASR_SERVER_SCRIPT)],
+            cwd=str(LLM_ROOT),
+            env=env,
+            stdout=log_fp,
+            stderr=log_fp,
+            start_new_session=True,
+        )
+        log_fp.close()
+        time.sleep(0.8)
+        if proc.poll() is not None:
+            tail = ASR_LOG_FILE.read_text(errors='replace')[-2000:] if ASR_LOG_FILE.is_file() else ''
+            print(f'Drawing Studio ASR: 侧车启动失败 (exit={proc.returncode}): {tail}', flush=True)
+            return None
+        print(f'Drawing Studio ASR: 已在 127.0.0.1:{ASR_PORT} 后台拉起 {env["ASR_MODEL_ID"]} (pid={proc.pid})', flush=True)
+        return {'pid': proc.pid, 'port': ASR_PORT, 'model': env['ASR_MODEL_ID']}
+    except Exception as exc:
+        print(f'Drawing Studio ASR: 侧车启动跳过 ({exc})', flush=True)
+        return None
+
+
 def bootstrap_llm(config: dict | None = None):
     cfg = config if isinstance(config, dict) else {}
     LLM_ROOT.mkdir(parents=True, exist_ok=True)
@@ -1016,7 +1390,9 @@ def bootstrap_llm(config: dict | None = None):
         argv = build_ninfer_argv(binary, model_path, cfg, aux_path=aux_path, config_toml=config_toml)
         alias = str(cfg.get('model_alias') or 'qwen4-35b-a3b-uncensored').strip() or 'qwen4-35b-a3b-uncensored'
         frpc_pid = ensure_frpc_tunnel(cfg)
-        return _start(argv, alias=alias, model_path=model_path, engine='ninfer', frpc_pid=frpc_pid, wait_timeout=480.0)
+        started_llm = _start(argv, alias=alias, model_path=model_path, engine='ninfer', frpc_pid=frpc_pid, wait_timeout=480.0)
+        ensure_asr_server(cfg)
+        return started_llm
 
     binary = ensure_llama_server()
     mmproj = cfg.get('mmproj_filename') if cfg.get('enable_vision') else None
@@ -1036,7 +1412,9 @@ def bootstrap_llm(config: dict | None = None):
     argv = build_server_argv(binary, model_path, cfg, mmproj_path=mmproj_path)
     alias = str(cfg.get('model_alias') or 'qwen3.8-27b-uncensored').strip() or 'qwen3.8-27b-uncensored'
     frpc_pid = ensure_frpc_tunnel(cfg)
-    return _start(argv, alias=alias, model_path=model_path, engine='llama_cpp', frpc_pid=frpc_pid, wait_timeout=360.0)
+    started_llm = _start(argv, alias=alias, model_path=model_path, engine='llama_cpp', frpc_pid=frpc_pid, wait_timeout=360.0)
+    ensure_asr_server(cfg)
+    return started_llm
 
 
 def restart_llm(config: dict | None = None):

@@ -1,15 +1,19 @@
 """Drawing Studio: independent, single-user ComfyUI control plane."""
+import array
 import asyncio
 import base64
+import collections
 import copy
 import html
 import inspect
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 import secrets
+import sys
 import time
 import uuid
 import weakref
@@ -241,6 +245,8 @@ async def lifespan(app):
     if sync_tasks:
         await asyncio.gather(*sync_tasks.values(), return_exceptions=True)
     await tasks.stop()
+    if llm_runtime is not None:
+        await llm_runtime._close_proxy_pool(delete_remote=True)
     if gallery and hasattr(gallery, 'close'):
         await gallery.close()
     if drive and hasattr(drive, 'aclose'):
@@ -2340,6 +2346,509 @@ for _openai_target_path in (
     _endpoint_handler = _make_llm_proxy_handler(_openai_target_path)
     app.add_api_route(_openai_target_path, _endpoint_handler, methods=['POST'])
     app.add_api_route('/api/llm' + _openai_target_path, _endpoint_handler, methods=['POST'])
+
+
+ASR_SIDECAR_PORT = 8782
+ASR_MAX_SEGMENT_MS = 25000
+ASR_PARTIAL_INTERVAL_SEC = 1.35
+ASR_FALLBACK_WINDOW_BYTES = 16000 * 2 * 16  # ~16s at 16 kHz mono pcm_s16le
+_ISO_TO_QWEN_ASR_LANG = {
+    'yue': 'Cantonese',
+    'ja': 'Japanese',
+    'ko': 'Korean',
+    'fr': 'French',
+    'de': 'German',
+    'es': 'Spanish',
+    'ru': 'Russian',
+    'pt': 'Portuguese',
+    'it': 'Italian',
+    'ar': 'Arabic',
+}
+
+
+def _downmix_pcm16le_to_mono(pcm_bytes: bytes, channels: int) -> bytes:
+    if channels <= 1:
+        usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        return pcm_bytes[:usable] if usable > 0 else b''
+    frame_width = 2 * channels
+    usable = len(pcm_bytes) - (len(pcm_bytes) % frame_width)
+    if usable <= 0:
+        return b''
+    samples = array.array('h')
+    samples.frombytes(pcm_bytes[:usable])
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    mono = array.array(
+        'h',
+        (sum(samples[idx:idx + channels]) // channels for idx in range(0, len(samples), channels)),
+    )
+    if sys.byteorder != 'little':
+        mono.byteswap()
+    return mono.tobytes()
+
+
+def _pcm16le_rms_and_peak(frame_bytes: bytes) -> tuple[float, int]:
+    sample_count = len(frame_bytes) // 2
+    if sample_count <= 0:
+        return 0.0, 0
+    samples = array.array('h')
+    samples.frombytes(frame_bytes[:sample_count * 2])
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    sq_sum = 0
+    peak = 0
+    for val in samples:
+        mag = -val if val < 0 else val
+        if mag > peak:
+            peak = mag
+        sq_sum += val * val
+    return math.sqrt(sq_sum / sample_count), peak
+
+
+def _resolve_qwen_asr_language(language_hints) -> str | None:
+    if not isinstance(language_hints, list) or not language_hints:
+        return None
+    tags = []
+    for raw_tag in language_hints:
+        if isinstance(raw_tag, str) and raw_tag.strip():
+            sub = raw_tag.strip().split('-', 1)[0].split('_', 1)[0].lower()
+            if sub and sub not in tags:
+                tags.append(sub)
+    if not tags or set(tags) <= {'zh', 'en'}:
+        # Auto-detect preserves bilingual Chinese + English technical code-switching
+        return None
+    if len(tags) == 1:
+        return _ISO_TO_QWEN_ASR_LANG.get(tags[0])
+    return None
+
+
+@app.get('/api/asr/health')
+async def asr_sidecar_health():
+    from .runtime import AdapterError
+    rt = _get_llm_runtime()
+    if rt.handle.get('state') != 'ready':
+        return JSONResponse(
+            {'ok': False, 'status': 'llm_not_ready', 'message': 'Colab GPU 运行时未就绪'},
+            status_code=503,
+        )
+    try:
+        status_code, _, raw_bytes = await rt.proxy_http('GET', '/health', timeout=12.0, port=ASR_SIDECAR_PORT)
+        payload = json.loads(raw_bytes.decode('utf-8')) if raw_bytes else {'ok': False}
+        return JSONResponse(payload, status_code=status_code)
+    except (AdapterError, ValueError) as exc:
+        return JSONResponse({'ok': False, 'status': 'asr_unreachable', 'error': str(exc)}, status_code=503)
+
+
+@app.websocket('/api/asr/soniox/ws')
+async def soniox_asr_websocket(websocket: WebSocket):
+    from .runtime import AdapterError
+    try:
+        identity = auth.check(websocket)
+    except HTTPException:
+        await websocket.close(code=4401)
+        return
+    if identity == 'session' and not _is_same_origin_websocket(websocket):
+        await websocket.close(code=4403)
+        return
+
+    await websocket.accept()
+    send_lock = asyncio.Lock()
+    seq_counter = 0
+
+    def next_seq() -> int:
+        nonlocal seq_counter
+        seq_counter += 1
+        return seq_counter
+
+    async def send_json_frame(frame_obj: dict) -> bool:
+        try:
+            async with send_lock:
+                await websocket.send_text(json.dumps(frame_obj, ensure_ascii=False))
+            return True
+        except (WebSocketDisconnect, RuntimeError):
+            return False
+
+    # 1) Wait for start config JSON (allowing warm preconnect sockets to sit idle indefinitely)
+    start_cfg = None
+    try:
+        while start_cfg is None:
+            incoming = await websocket.receive()
+            msg_type = incoming.get('type')
+            if msg_type == 'websocket.disconnect':
+                return
+            text_frame = incoming.get('text')
+            if text_frame is None:
+                continue
+            if text_frame == '':
+                await send_json_frame({'seq': next_seq(), 'tokens': [], 'finished': True})
+                return
+            try:
+                parsed_msg = json.loads(text_frame)
+            except ValueError:
+                await send_json_frame({
+                    'error_code': 400,
+                    'error_type': 'invalid_request',
+                    'error_message': 'Invalid start JSON',
+                })
+                await websocket.close(code=1008)
+                return
+            if not isinstance(parsed_msg, dict):
+                continue
+            if parsed_msg.get('type') == 'ping':
+                await send_json_frame({'type': 'pong', 'id': parsed_msg.get('id')})
+                continue
+            start_cfg = parsed_msg
+    except WebSocketDisconnect:
+        return
+
+    rt = _get_llm_runtime()
+    if rt.handle.get('state') != 'ready':
+        await send_json_frame({
+            'error_code': 503,
+            'error_type': 'service_unavailable',
+            'error_message': 'Colab GPU runtime is not ready',
+        })
+        await websocket.close(code=1011)
+        return
+
+    try:
+        sample_rate = int(start_cfg.get('sample_rate') or 16000)
+    except (TypeError, ValueError):
+        sample_rate = 16000
+    sample_rate = max(8000, min(48000, sample_rate))
+    try:
+        num_channels = int(start_cfg.get('num_channels') or 1)
+    except (TypeError, ValueError):
+        num_channels = 1
+    num_channels = max(1, min(8, num_channels))
+    endpoint_detection = start_cfg.get('enable_endpoint_detection') is not False
+    try:
+        endpoint_delay_ms = int(start_cfg.get('max_endpoint_delay_ms') or 1000)
+    except (TypeError, ValueError):
+        endpoint_delay_ms = 1000
+    endpoint_delay_ms = max(400, min(3000, endpoint_delay_ms))
+    asr_language = _resolve_qwen_asr_language(start_cfg.get('language_hints'))
+
+    frame_ms = 20
+    frame_samples = max(160, (sample_rate * frame_ms) // 1000)
+    mono_frame_bytes = frame_samples * 2
+    raw_input_align = 2 * num_channels
+
+    job_queue: asyncio.Queue = asyncio.Queue()
+    finished_event = asyncio.Event()
+    committed_utterances: set[int] = set()
+    utterance_index = 1
+    finish_requested = False
+
+    async def transcribe_pcm_segment(pcm_payload: bytes) -> str:
+        if len(pcm_payload) < mono_frame_bytes * 2:
+            return ''
+        req_body = {
+            'pcm_b64': base64.b64encode(pcm_payload).decode('ascii'),
+            'sample_rate': sample_rate,
+            'language': asr_language,
+        }
+        status_code, _, raw_resp = await rt.proxy_http(
+            'POST',
+            '/transcribe',
+            payload=req_body,
+            timeout=35.0,
+            port=ASR_SIDECAR_PORT,
+        )
+        resp_obj = json.loads(raw_resp.decode('utf-8')) if raw_resp else {}
+        if status_code != 200 or not resp_obj.get('ok'):
+            err_detail = resp_obj.get('error') or f'HTTP {status_code}'
+            raise AdapterError(f'Colab ASR error: {err_detail}')
+        return str(resp_obj.get('text') or '').strip()
+
+    async def transcription_worker():
+        try:
+            while True:
+                kind, seg_idx, pcm_payload = await job_queue.get()
+                if kind == 'STOP':
+                    return
+                if kind == 'PARTIAL':
+                    if finish_requested or not job_queue.empty() or seg_idx in committed_utterances or seg_idx != utterance_index:
+                        continue
+                    try:
+                        partial_text = await transcribe_pcm_segment(pcm_payload)
+                    except Exception as exc:
+                        log.debug('ASR partial preview skipped: %s', exc)
+                        continue
+                    if partial_text and not finish_requested and seg_idx not in committed_utterances and seg_idx == utterance_index:
+                        await send_json_frame({
+                            'seq': next_seq(),
+                            'tokens': [{'text': partial_text, 'is_final': False}],
+                        })
+                    continue
+
+                if kind == 'COMMIT':
+                    committed_utterances.add(seg_idx)
+                    try:
+                        final_text = await transcribe_pcm_segment(pcm_payload)
+                    except Exception as exc:
+                        await send_json_frame({
+                            'error_code': 503,
+                            'error_type': 'upstream_error',
+                            'error_message': str(exc)[:160],
+                        })
+                        finished_event.set()
+                        return
+                    if final_text:
+                        await send_json_frame({
+                            'seq': next_seq(),
+                            'tokens': [
+                                {'text': final_text, 'is_final': True},
+                                {'text': '<end>', 'is_final': True},
+                            ],
+                        })
+                    continue
+
+                if kind == 'FINISH':
+                    committed_utterances.add(seg_idx)
+                    try:
+                        tail_text = await transcribe_pcm_segment(pcm_payload) if pcm_payload else ''
+                    except Exception as exc:
+                        await send_json_frame({
+                            'error_code': 503,
+                            'error_type': 'upstream_error',
+                            'error_message': str(exc)[:160],
+                        })
+                        finished_event.set()
+                        return
+                    tokens = [{'text': tail_text, 'is_final': True}] if tail_text else []
+                    await send_json_frame({
+                        'seq': next_seq(),
+                        'tokens': tokens,
+                        'finished': True,
+                    })
+                    finished_event.set()
+                    return
+        except asyncio.CancelledError:
+            return
+
+    worker_task = asyncio.create_task(transcription_worker())
+
+    # Sample-count VAD & hold-to-talk buffers
+    raw_carry = bytearray()
+    mono_carry = bytearray()
+    preroll_frames = collections.deque(maxlen=15)  # 300 ms pre-roll
+    onset_flags = collections.deque(maxlen=6)      # 120 ms onset window
+    noise_floor = 85.0
+    in_speech = False
+    speech_buf = bytearray()
+    speech_total_ms = 0
+    speech_voiced_ms = 0
+    trailing_silence_ms = 0
+    committed_count = 0
+    last_partial_wall = 0.0
+
+    fallback_buf = bytearray()
+    fallback_peak = 0
+    hold_buf = bytearray()
+    hold_peak = 0
+    hold_ms = 0
+    hold_voiced_ms = 0
+
+    def process_mono_frame(frame: bytes):
+        nonlocal noise_floor, in_speech, speech_total_ms, speech_voiced_ms
+        nonlocal trailing_silence_ms, utterance_index, committed_count, last_partial_wall
+        nonlocal fallback_peak, hold_peak, hold_ms, hold_voiced_ms
+
+        rms, peak = _pcm16le_rms_and_peak(frame)
+
+        if not endpoint_detection:
+            hold_buf.extend(frame)
+            if peak > hold_peak:
+                hold_peak = peak
+            hold_ms += frame_ms
+            if rms >= 200.0 or peak >= 1400:
+                hold_voiced_ms += frame_ms
+            now_wall = time.monotonic()
+            if (
+                not finish_requested
+                and hold_ms >= 700
+                and hold_voiced_ms >= 180
+                and now_wall - last_partial_wall >= ASR_PARTIAL_INTERVAL_SEC
+                and job_queue.empty()
+            ):
+                last_partial_wall = now_wall
+                preview_slice = bytes(hold_buf[-sample_rate * 2 * 14:])
+                job_queue.put_nowait(('PARTIAL', utterance_index, preview_slice))
+            if hold_ms >= ASR_MAX_SEGMENT_MS:
+                segment = bytes(hold_buf)
+                hold_buf.clear()
+                hold_peak = 0
+                hold_ms = 0
+                hold_voiced_ms = 0
+                seg_id = utterance_index
+                utterance_index += 1
+                committed_count += 1
+                last_partial_wall = now_wall
+                job_queue.put_nowait(('COMMIT', seg_id, segment))
+            return
+
+        # Keep bounded fallback window for short/quiet clips where adaptive VAD never triggers
+        if committed_count == 0:
+            fallback_buf.extend(frame)
+            if len(fallback_buf) > ASR_FALLBACK_WINDOW_BYTES:
+                del fallback_buf[:len(fallback_buf) - ASR_FALLBACK_WINDOW_BYTES]
+            if peak > fallback_peak:
+                fallback_peak = peak
+
+        threshold = max(200.0, noise_floor * 2.6)
+        voiced = rms >= threshold or peak >= 1400
+
+        if not in_speech:
+            preroll_frames.append(frame)
+            onset_flags.append(1 if voiced else 0)
+            if not voiced:
+                noise_floor = max(40.0, min(320.0, noise_floor * 0.98 + rms * 0.02))
+            if sum(onset_flags) >= 3:
+                in_speech = True
+                speech_buf.clear()
+                for pre_f in preroll_frames:
+                    speech_buf.extend(pre_f)
+                preroll_frames.clear()
+                onset_flags.clear()
+                speech_total_ms = len(speech_buf) // mono_frame_bytes * frame_ms
+                speech_voiced_ms = 60
+                trailing_silence_ms = 0
+                last_partial_wall = time.monotonic()
+            return
+
+        speech_buf.extend(frame)
+        speech_total_ms += frame_ms
+        if voiced:
+            speech_voiced_ms += frame_ms
+            trailing_silence_ms = 0
+        else:
+            trailing_silence_ms += frame_ms
+
+        now_wall = time.monotonic()
+        if (
+            not finish_requested
+            and speech_voiced_ms >= 300
+            and speech_total_ms >= 640
+            and trailing_silence_ms < endpoint_delay_ms
+            and now_wall - last_partial_wall >= ASR_PARTIAL_INTERVAL_SEC
+            and job_queue.empty()
+        ):
+            last_partial_wall = now_wall
+            preview_slice = bytes(speech_buf[-sample_rate * 2 * 14:])
+            job_queue.put_nowait(('PARTIAL', utterance_index, preview_slice))
+
+        if (trailing_silence_ms >= endpoint_delay_ms and speech_voiced_ms >= 120) or speech_total_ms >= ASR_MAX_SEGMENT_MS:
+            segment = bytes(speech_buf)
+            speech_buf.clear()
+            in_speech = False
+            speech_total_ms = 0
+            speech_voiced_ms = 0
+            trailing_silence_ms = 0
+            seg_id = utterance_index
+            utterance_index += 1
+            committed_count += 1
+            fallback_buf.clear()
+            fallback_peak = 0
+            job_queue.put_nowait(('COMMIT', seg_id, segment))
+
+    def ingest_pcm_chunk(raw_chunk: bytes):
+        if not raw_chunk:
+            return
+        raw_carry.extend(raw_chunk)
+        usable = len(raw_carry) - (len(raw_carry) % raw_input_align)
+        if usable <= 0:
+            return
+        aligned = bytes(raw_carry[:usable])
+        del raw_carry[:usable]
+        mono_bytes = _downmix_pcm16le_to_mono(aligned, num_channels)
+        mono_carry.extend(mono_bytes)
+        while len(mono_carry) >= mono_frame_bytes:
+            frame = bytes(mono_carry[:mono_frame_bytes])
+            del mono_carry[:mono_frame_bytes]
+            process_mono_frame(frame)
+
+    def flush_remaining_for_finish() -> bytes:
+        if len(raw_carry) >= raw_input_align:
+            usable = len(raw_carry) - (len(raw_carry) % raw_input_align)
+            mono_carry.extend(_downmix_pcm16le_to_mono(bytes(raw_carry[:usable]), num_channels))
+            raw_carry.clear()
+        if len(mono_carry) >= 2:
+            even = len(mono_carry) - (len(mono_carry) % 2)
+            tail = bytes(mono_carry[:even])
+            mono_carry.clear()
+            if not endpoint_detection:
+                hold_buf.extend(tail)
+            elif in_speech:
+                speech_buf.extend(tail)
+            elif committed_count == 0:
+                fallback_buf.extend(tail)
+
+        if not endpoint_detection:
+            if hold_peak >= 80 and len(hold_buf) >= mono_frame_bytes * 4:
+                return bytes(hold_buf)
+            return b''
+        if in_speech and speech_voiced_ms >= 80 and len(speech_buf) >= mono_frame_bytes * 4:
+            return bytes(speech_buf)
+        if committed_count == 0 and fallback_peak >= 120 and len(fallback_buf) >= mono_frame_bytes * 4:
+            return bytes(fallback_buf)
+        return b''
+
+    try:
+        while not finished_event.is_set():
+            recv_task = asyncio.create_task(websocket.receive())
+            done_wait = asyncio.create_task(finished_event.wait())
+            done_set, pending_set = await asyncio.wait(
+                {recv_task, done_wait},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p_task in pending_set:
+                p_task.cancel()
+            await asyncio.gather(*pending_set, return_exceptions=True)
+
+            if done_wait in done_set and finished_event.is_set():
+                break
+
+            incoming = recv_task.result()
+            msg_type = incoming.get('type')
+            if msg_type == 'websocket.disconnect':
+                break
+
+            binary_frame = incoming.get('bytes')
+            if binary_frame is not None:
+                if not finish_requested:
+                    ingest_pcm_chunk(binary_frame)
+                continue
+
+            text_frame = incoming.get('text')
+            if text_frame is None:
+                continue
+            if text_frame == '':
+                if not finish_requested:
+                    finish_requested = True
+                    remaining_pcm = flush_remaining_for_finish()
+                    seg_id = utterance_index
+                    utterance_index += 1
+                    job_queue.put_nowait(('FINISH', seg_id, remaining_pcm))
+                continue
+
+            try:
+                ctrl_msg = json.loads(text_frame)
+            except ValueError:
+                continue
+            if isinstance(ctrl_msg, dict) and ctrl_msg.get('type') == 'ping':
+                await send_json_frame({'type': 'pong', 'id': ctrl_msg.get('id')})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if not worker_task.done():
+            job_queue.put_nowait(('STOP', 0, b''))
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+        try:
+            await websocket.close(code=1000)
+        except Exception:
+            pass
 
 
 def api_error(message, code, status):
