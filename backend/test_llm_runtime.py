@@ -804,6 +804,7 @@ class AsrAndProxyStabilityTests(unittest.IsolatedAsyncioTestCase):
             tone_frame = _array.array('h', [2400 if (i % 20) < 10 else -2400 for i in range(320)]).tobytes()
 
             with (
+                patch.dict(os.environ, {'DRAWING_ASR_PRIMARY': 'colab'}),
                 patch.object(main, 'db', db),
                 patch.object(main, 'auth', auth_obj),
                 patch.object(main, 'llm_runtime', llm_rt),
@@ -867,6 +868,113 @@ class AsrAndProxyStabilityTests(unittest.IsolatedAsyncioTestCase):
                             break
                 tokens_fo = [tok['text'] for f in frames_failover if f.get('finished') for tok in f.get('tokens', [])]
                 self.assertEqual(tokens_fo, ['本地高可用兜底识别成功'])
+
+    def test_local_cpu_primary_asr_offloads_partials_and_fails_over_to_colab(self):
+        from starlette.testclient import TestClient
+        from .runtime import AdapterError
+        import array as _array
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = main.Database(root / 'studio.sqlite3')
+            db.save('settings', {'id': 'main', 'password_hash': main.password_hash('pw-test')})
+            auth_obj = main.Auth(db)
+            api_key = auth_obj.key('raft-voice-local-primary')['key']
+            llm_rt = LlmRuntime(lambda: db.get('settings', 'main'), data_dir=root)
+            llm_rt.handle = {'state': 'ready', 'endpoint': 'ep-l4-ready'}
+
+            local_calls = []
+            colab_calls = []
+            fail_local = False
+
+            async def fake_local_asr(method, path, *, payload=None, timeout_s=15.0):
+                local_calls.append((method, path, bool((payload or {}).get('is_partial'))))
+                if path == '/health':
+                    return 200, {'ok': True, 'status': 'ready', 'backend': '270kp-local-cpu'}
+                if fail_local:
+                    raise AdapterError('local uds socket restarting')
+                return 200, {'ok': True, 'text': '本机CPU主用极速出字'}
+
+            async def fake_colab_proxy(method, path, *, payload=None, **kw):
+                colab_calls.append((method, path))
+                return 200, {}, json.dumps({'ok': True, 'text': 'Colab备路接管出字'}).encode('utf-8')
+
+            llm_rt.proxy_http = fake_colab_proxy
+            tone_frame = _array.array('h', [2400 if (i % 20) < 10 else -2400 for i in range(320)]).tobytes()
+
+            with (
+                patch.dict(os.environ, {'DRAWING_ASR_PRIMARY': 'local'}),
+                patch.object(main, 'db', db),
+                patch.object(main, 'auth', auth_obj),
+                patch.object(main, 'llm_runtime', llm_rt),
+                patch.object(main, '_resolve_local_asr_endpoint', return_value=('/tmp/fake.sock', 'http://local-asr')),
+                patch.object(main, '_request_local_asr', side_effect=fake_local_asr),
+            ):
+                client = TestClient(main.app)
+                # 1) Default local primary health check hits local UDS immediately without probing Colab
+                r_health = client.get('/api/asr/health', headers={'Authorization': f'Bearer {api_key}'})
+                self.assertEqual(r_health.status_code, 200)
+                self.assertEqual(r_health.json()['tier'], 'local-cpu-primary')
+                self.assertEqual(len(colab_calls), 0)
+
+                # 2) Short utterance final goes straight to local CPU; Colab not touched for FINAL
+                with client.websocket_connect(
+                    '/api/asr/soniox/ws',
+                    headers={'Authorization': f'Bearer {api_key}'},
+                ) as ws:
+                    ws.send_text(json.dumps({
+                        'api_key': api_key,
+                        'sample_rate': 16000,
+                        'num_channels': 1,
+                        'enable_endpoint_detection': False,
+                    }))
+                    for _ in range(12):
+                        ws.send_bytes(tone_frame)
+                    ws.send_text('')
+                    frames = []
+                    while True:
+                        msg = json.loads(ws.receive_text())
+                        frames.append(msg)
+                        if msg.get('finished'):
+                            break
+                tokens = [tok['text'] for f in frames if f.get('finished') for tok in f.get('tokens', [])]
+                self.assertEqual(tokens, ['本机CPU主用极速出字'])
+                self.assertEqual(len(colab_calls), 0)
+
+                # 3) If local UDS fails, WS seamlessly fails over to Colab ASR
+                fail_local = True
+                with client.websocket_connect(
+                    '/api/asr/soniox/ws',
+                    headers={'Authorization': f'Bearer {api_key}'},
+                ) as ws:
+                    ws.send_text(json.dumps({
+                        'api_key': api_key,
+                        'sample_rate': 16000,
+                        'num_channels': 1,
+                        'enable_endpoint_detection': False,
+                    }))
+                    for _ in range(12):
+                        ws.send_bytes(tone_frame)
+                    ws.send_text('')
+                    frames_fb = []
+                    while True:
+                        msg = json.loads(ws.receive_text())
+                        frames_fb.append(msg)
+                        if msg.get('finished'):
+                            break
+                tokens_fb = [tok['text'] for f in frames_fb if f.get('finished') for tok in f.get('tokens', [])]
+                self.assertEqual(tokens_fb, ['Colab备路接管出字'])
+                self.assertEqual(len(colab_calls), 1)
+
+        # Verify ninfer-serve payload normalization injects reasoning_effort='off' for Qwen4 when enable_thinking=False
+        norm_q4 = main._normalize_llm_proxy_payload(
+            '/v1/chat/completions',
+            {'model': 'any', 'messages': [], 'chat_template_kwargs': {'enable_thinking': False}},
+            {'engine': 'ninfer', 'enable_thinking': True},
+            {'engine': 'ninfer', 'model_alias': 'qwen4-35b-a3b-unbound', 'loaded_models': ['qwen4-35b-a3b-unbound']},
+        )
+        self.assertEqual(norm_q4['model'], 'qwen4-35b-a3b-unbound')
+        self.assertEqual(norm_q4['reasoning_effort'], 'off')
 
 
 if __name__ == '__main__':
