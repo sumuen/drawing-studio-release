@@ -2733,14 +2733,24 @@ async def soniox_asr_websocket(websocket: WebSocket):
     mono_frame_bytes = frame_samples * 2
     raw_input_align = 2 * num_channels
 
+    clause_silence_ms = min(endpoint_delay_ms, 880)
     job_queue: asyncio.Queue = asyncio.Queue()
     finished_event = asyncio.Event()
     committed_utterances: set[int] = set()
+    last_partial_bytes_by_seg: dict[int, int] = {}
     utterance_index = 1
+    pending_commit_jobs = 0
     finish_requested = False
     partial_task: asyncio.Task | None = None
     colab_failed_in_session = False
     local_failed_in_session = False
+
+    def _partial_interval_for_ms(buffered_ms: int) -> float:
+        if buffered_ms < 4000:
+            return ASR_PARTIAL_INTERVAL_SEC
+        if buffered_ms < 8000:
+            return max(ASR_PARTIAL_INTERVAL_SEC, 1.85)
+        return max(ASR_PARTIAL_INTERVAL_SEC, 2.40)
 
     async def _transcribe_via_colab(
         pcm_payload: bytes,
@@ -2789,16 +2799,11 @@ async def soniox_asr_websocket(websocket: WebSocket):
         timeout_s: float,
         is_partial: bool,
     ) -> str:
-        req_payload = pcm_body_getter()
+        req_payload = dict(pcm_body_getter())
         if is_partial:
-            # Cap local CPU partial slice to last ~3.2s and mark is_partial so busy lock skips immediately
-            short_slice = pcm_payload[-sample_rate * 2 * 3 - (sample_rate * 2 // 5):]
-            req_payload = {
-                'pcm_b64': base64.b64encode(short_slice).decode('ascii'),
-                'sample_rate': sample_rate,
-                'language': asr_language,
-                'is_partial': True,
-            }
+            # Never slice a short tail window: transcribe the full current uncommitted segment
+            # with non-blocking `is_partial: True` so `@holtjs/live` activePartial never erases earlier words.
+            req_payload['is_partial'] = True
         local_res = await _request_local_asr('POST', '/transcribe', payload=req_payload, timeout_s=timeout_s)
         if local_res is None:
             raise AdapterError('Local ASR endpoint not configured')
@@ -2806,6 +2811,8 @@ async def soniox_asr_websocket(websocket: WebSocket):
         if local_code != 200 or not local_obj.get('ok'):
             err_detail = local_obj.get('error') or f'HTTP {local_code}'
             raise AdapterError(f'Local ASR error: {err_detail}')
+        if is_partial and local_obj.get('skipped_busy'):
+            return ''
         return str(local_obj.get('text') or '').strip()
 
     async def transcribe_pcm_segment(
@@ -2832,20 +2839,6 @@ async def soniox_asr_websocket(websocket: WebSocket):
         local_available = not local_failed_in_session and bool(_resolve_local_asr_endpoint()[1])
 
         if prefer_local and local_available:
-            # Offload fire-and-forget live partial previews to Colab GPU when ready so local 270kp CPU lock
-            # stays 100% idle for instant zero-wait FINISH transcription when the user releases the mic.
-            if is_partial and not colab_failed_in_session and rt.handle.get('state') == 'ready':
-                try:
-                    return await _transcribe_via_colab(
-                        pcm_payload,
-                        pcm_body_getter=_get_pcm_req_body,
-                        timeout_s=timeout_s,
-                        is_partial=True,
-                        has_backup=True,
-                    )
-                except Exception:
-                    return ''
-
             try:
                 return await _transcribe_via_local(
                     pcm_payload,
@@ -2895,43 +2888,63 @@ async def soniox_asr_websocket(websocket: WebSocket):
         )
 
     async def _run_partial_preview(seg_idx: int, pcm_payload: bytes):
-        if finish_requested or not job_queue.empty() or seg_idx in committed_utterances or seg_idx != utterance_index:
+        if (
+            finish_requested
+            or pending_commit_jobs > 0
+            or not job_queue.empty()
+            or seg_idx in committed_utterances
+            or seg_idx != utterance_index
+        ):
             return
         try:
             partial_text = await transcribe_pcm_segment(pcm_payload, timeout_s=8.0, is_partial=True)
         except (Exception, asyncio.CancelledError) as exc:
             log.debug('ASR partial preview skipped: %s', exc)
             return
+        prev_bytes = last_partial_bytes_by_seg.get(seg_idx, 0)
         if (
             partial_text
             and not finish_requested
+            and pending_commit_jobs == 0
             and job_queue.empty()
             and seg_idx not in committed_utterances
             and seg_idx == utterance_index
+            and len(pcm_payload) >= prev_bytes
         ):
+            last_partial_bytes_by_seg[seg_idx] = len(pcm_payload)
             await send_json_frame({
                 'seq': next_seq(),
                 'tokens': [{'text': partial_text, 'is_final': False}],
             })
 
-    def maybe_launch_partial(seg_idx: int, preview_slice: bytes):
+    def maybe_launch_partial(seg_idx: int, full_segment_pcm: bytes):
         nonlocal partial_task
-        if finish_requested or not job_queue.empty():
+        if finish_requested or pending_commit_jobs > 0 or not job_queue.empty():
             return
         if partial_task is not None and not partial_task.done():
             return
         direct_ready = hasattr(rt, '_direct_wg_peer_ip') and bool(rt._direct_wg_peer_ip(ASR_SIDECAR_PORT))
         local_only = (
-            (prefer_local and not local_failed_in_session and has_local_endpoint and rt.handle.get('state') != 'ready')
+            (prefer_local and not local_failed_in_session and has_local_endpoint)
             or colab_failed_in_session
             or rt.handle.get('state') != 'ready'
         )
         if not direct_ready and not local_only and 'proxy_http' not in rt.__dict__ and not rt._proxy_idle:
             rt._schedule_prewarm()
             return
-        partial_task = asyncio.create_task(_run_partial_preview(seg_idx, preview_slice))
+        partial_task = asyncio.create_task(_run_partial_preview(seg_idx, full_segment_pcm))
+
+    def _enqueue_commit_segment(segment_pcm: bytes):
+        nonlocal utterance_index, committed_count, pending_commit_jobs
+        seg_id = utterance_index
+        utterance_index += 1
+        committed_count += 1
+        committed_utterances.add(seg_id)
+        pending_commit_jobs += 1
+        job_queue.put_nowait(('COMMIT', seg_id, segment_pcm))
 
     async def transcription_worker():
+        nonlocal pending_commit_jobs
         try:
             while True:
                 kind, seg_idx, pcm_payload = await job_queue.get()
@@ -2941,6 +2954,14 @@ async def soniox_asr_websocket(websocket: WebSocket):
                     committed_utterances.add(seg_idx)
                     try:
                         final_text = await transcribe_pcm_segment(pcm_payload)
+                        if final_text:
+                            await send_json_frame({
+                                'seq': next_seq(),
+                                'tokens': [
+                                    {'text': final_text, 'is_final': True},
+                                    {'text': '<end>', 'is_final': True},
+                                ],
+                            })
                     except Exception as exc:
                         await send_json_frame({
                             'error_code': 503,
@@ -2949,14 +2970,8 @@ async def soniox_asr_websocket(websocket: WebSocket):
                         })
                         finished_event.set()
                         return
-                    if final_text:
-                        await send_json_frame({
-                            'seq': next_seq(),
-                            'tokens': [
-                                {'text': final_text, 'is_final': True},
-                                {'text': '<end>', 'is_final': True},
-                            ],
-                        })
+                    finally:
+                        pending_commit_jobs = max(0, pending_commit_jobs - 1)
                     continue
 
                 if kind == 'FINISH':
@@ -3000,61 +3015,86 @@ async def soniox_asr_websocket(websocket: WebSocket):
 
     fallback_buf = bytearray()
     fallback_peak = 0
+    fallback_voiced_ms = 0
     hold_buf = bytearray()
     hold_peak = 0
     hold_ms = 0
     hold_voiced_ms = 0
+    hold_trailing_silence_ms = 0
+    hold_noise_floor = 85.0
+
+    def _reset_fallback_window():
+        nonlocal fallback_peak, fallback_voiced_ms
+        fallback_buf.clear()
+        fallback_peak = 0
+        fallback_voiced_ms = 0
 
     def process_mono_frame(frame: bytes):
         nonlocal noise_floor, in_speech, speech_total_ms, speech_voiced_ms
-        nonlocal trailing_silence_ms, utterance_index, committed_count, last_partial_wall
-        nonlocal fallback_peak, hold_peak, hold_ms, hold_voiced_ms
+        nonlocal trailing_silence_ms, last_partial_wall
+        nonlocal fallback_peak, fallback_voiced_ms
+        nonlocal hold_peak, hold_ms, hold_voiced_ms, hold_trailing_silence_ms, hold_noise_floor
 
         rms, peak = _pcm16le_rms_and_peak(frame)
+        hard_cap_ms = min(ASR_MAX_SEGMENT_MS, 12000)
 
         if not endpoint_detection:
+            hold_thresh = max(200.0, hold_noise_floor * 2.6)
+            hold_voiced = rms >= hold_thresh or peak >= 1400
+            if not hold_voiced and hold_voiced_ms == 0:
+                hold_noise_floor = max(40.0, min(320.0, hold_noise_floor * 0.98 + rms * 0.02))
             hold_buf.extend(frame)
             if peak > hold_peak:
                 hold_peak = peak
             hold_ms += frame_ms
-            if rms >= 200.0 or peak >= 1400:
+            if hold_voiced:
                 hold_voiced_ms += frame_ms
+                hold_trailing_silence_ms = 0
+            else:
+                hold_trailing_silence_ms += frame_ms
             now_wall = time.monotonic()
             if (
                 not finish_requested
                 and hold_ms >= 700
                 and hold_voiced_ms >= 180
-                and now_wall - last_partial_wall >= ASR_PARTIAL_INTERVAL_SEC
+                and now_wall - last_partial_wall >= _partial_interval_for_ms(hold_ms)
+                and pending_commit_jobs == 0
                 and job_queue.empty()
             ):
                 last_partial_wall = now_wall
-                preview_slice = bytes(hold_buf[-sample_rate * 2 * 14:])
-                maybe_launch_partial(utterance_index, preview_slice)
-            if hold_ms >= ASR_MAX_SEGMENT_MS:
+                maybe_launch_partial(utterance_index, bytes(hold_buf))
+
+            breath_commit = hold_ms >= 6400 and hold_voiced_ms >= 400 and hold_trailing_silence_ms >= 320
+            cap_commit = hold_ms >= hard_cap_ms and hold_voiced_ms >= 140
+            if breath_commit or cap_commit:
                 segment = bytes(hold_buf)
                 hold_buf.clear()
                 hold_peak = 0
                 hold_ms = 0
                 hold_voiced_ms = 0
-                seg_id = utterance_index
-                utterance_index += 1
-                committed_count += 1
+                hold_trailing_silence_ms = 0
                 last_partial_wall = now_wall
-                job_queue.put_nowait(('COMMIT', seg_id, segment))
+                _enqueue_commit_segment(segment)
+            elif hold_ms >= hard_cap_ms and hold_voiced_ms == 0:
+                keep_silent = sample_rate * 2
+                if len(hold_buf) > keep_silent:
+                    del hold_buf[:len(hold_buf) - keep_silent]
+                hold_ms = 1000
+                hold_peak = 0
             return
-
-        # Keep bounded fallback window for short/quiet clips where adaptive VAD never triggers
-        if committed_count == 0:
-            fallback_buf.extend(frame)
-            if len(fallback_buf) > ASR_FALLBACK_WINDOW_BYTES:
-                del fallback_buf[:len(fallback_buf) - ASR_FALLBACK_WINDOW_BYTES]
-            if peak > fallback_peak:
-                fallback_peak = peak
 
         threshold = max(200.0, noise_floor * 2.6)
         voiced = rms >= threshold or peak >= 1400
 
         if not in_speech:
+            fb_cap = ASR_FALLBACK_WINDOW_BYTES if committed_count == 0 else (sample_rate * 2 * 4)
+            fallback_buf.extend(frame)
+            if len(fallback_buf) > fb_cap:
+                del fallback_buf[:len(fallback_buf) - fb_cap]
+            if peak > fallback_peak:
+                fallback_peak = peak
+            if voiced:
+                fallback_voiced_ms += frame_ms
             preroll_frames.append(frame)
             onset_flags.append(1 if voiced else 0)
             if not voiced:
@@ -3066,6 +3106,7 @@ async def soniox_asr_websocket(websocket: WebSocket):
                     speech_buf.extend(pre_f)
                 preroll_frames.clear()
                 onset_flags.clear()
+                _reset_fallback_window()
                 speech_total_ms = len(speech_buf) // mono_frame_bytes * frame_ms
                 speech_voiced_ms = 60
                 trailing_silence_ms = 0
@@ -3083,29 +3124,29 @@ async def soniox_asr_websocket(websocket: WebSocket):
         now_wall = time.monotonic()
         if (
             not finish_requested
-            and speech_voiced_ms >= 300
+            and speech_voiced_ms >= 260
             and speech_total_ms >= 640
-            and trailing_silence_ms < endpoint_delay_ms
-            and now_wall - last_partial_wall >= ASR_PARTIAL_INTERVAL_SEC
+            and trailing_silence_ms < clause_silence_ms
+            and now_wall - last_partial_wall >= _partial_interval_for_ms(speech_total_ms)
+            and pending_commit_jobs == 0
             and job_queue.empty()
         ):
             last_partial_wall = now_wall
-            preview_slice = bytes(speech_buf[-sample_rate * 2 * 14:])
-            maybe_launch_partial(utterance_index, preview_slice)
+            maybe_launch_partial(utterance_index, bytes(speech_buf))
 
-        if (trailing_silence_ms >= endpoint_delay_ms and speech_voiced_ms >= 120) or speech_total_ms >= ASR_MAX_SEGMENT_MS:
+        clause_end = trailing_silence_ms >= clause_silence_ms and speech_voiced_ms >= 160
+        breath_end = speech_total_ms >= 6400 and trailing_silence_ms >= 320 and speech_voiced_ms >= 400
+        cap_end = speech_total_ms >= hard_cap_ms and speech_voiced_ms >= 160
+        if clause_end or breath_end or cap_end:
             segment = bytes(speech_buf)
             speech_buf.clear()
             in_speech = False
             speech_total_ms = 0
             speech_voiced_ms = 0
             trailing_silence_ms = 0
-            seg_id = utterance_index
-            utterance_index += 1
-            committed_count += 1
-            fallback_buf.clear()
-            fallback_peak = 0
-            job_queue.put_nowait(('COMMIT', seg_id, segment))
+            _reset_fallback_window()
+            last_partial_wall = now_wall
+            _enqueue_commit_segment(segment)
 
     def ingest_pcm_chunk(raw_chunk: bytes):
         if not raw_chunk:
@@ -3136,7 +3177,7 @@ async def soniox_asr_websocket(websocket: WebSocket):
                 hold_buf.extend(tail)
             elif in_speech:
                 speech_buf.extend(tail)
-            elif committed_count == 0:
+            else:
                 fallback_buf.extend(tail)
 
         if not endpoint_detection:
@@ -3146,6 +3187,8 @@ async def soniox_asr_websocket(websocket: WebSocket):
         if in_speech and speech_voiced_ms >= 80 and len(speech_buf) >= mono_frame_bytes * 4:
             return bytes(speech_buf)
         if committed_count == 0 and fallback_peak >= 120 and len(fallback_buf) >= mono_frame_bytes * 4:
+            return bytes(fallback_buf)
+        if committed_count > 0 and fallback_voiced_ms >= 40 and fallback_peak >= 750 and len(fallback_buf) >= mono_frame_bytes * 4:
             return bytes(fallback_buf)
         return b''
 

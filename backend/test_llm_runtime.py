@@ -638,6 +638,7 @@ class AsrAndProxyStabilityTests(unittest.IsolatedAsyncioTestCase):
             tone_frame = _array.array('h', [2200 if (i % 20) < 10 else -2200 for i in range(320)]).tobytes()
 
             with (
+                patch.dict(os.environ, {'DRAWING_ASR_PRIMARY': 'colab', 'DRAWING_LOCAL_ASR_UDS': ''}),
                 patch.object(main, 'db', db),
                 patch.object(main, 'auth', auth_obj),
                 patch.object(main, 'llm_runtime', llm_rt),
@@ -975,6 +976,139 @@ class AsrAndProxyStabilityTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(norm_q4['model'], 'qwen4-35b-a3b-unbound')
         self.assertEqual(norm_q4['reasoning_effort'], 'off')
+
+    def test_continuous_multi_clause_speech_never_overwrites_earlier_speech(self):
+        from starlette.testclient import TestClient
+        import array as _array
+        import base64 as _b64
+        import time as _time
+
+        def make_voiced_200ms(tok_id: int) -> bytes:
+            amp = 2000 + tok_id * 50
+            return _array.array('h', [amp if (i % 20) < 10 else -amp for i in range(3200)]).tobytes()
+
+        def make_silence_ms(ms: int) -> bytes:
+            return _array.array('h', [10] * ((16000 * ms) // 1000)).tobytes()
+
+        def decode_tagged_pcm(pcm_b64: str) -> str:
+            raw = _b64.b64decode(pcm_b64)
+            samples = _array.array('h')
+            samples.frombytes(raw[:len(raw) - (len(raw) % 2)])
+            seen = []
+            for off in range(0, len(samples), 3200):
+                blk = samples[off:off + 3200]
+                if not blk:
+                    continue
+                pk = max(abs(x) for x in blk)
+                if pk >= 1800:
+                    tid = round((pk - 2000) / 50)
+                    if not seen or seen[-1] != tid:
+                        seen.append(tid)
+            return ''.join(f'句{t}' for t in seen)
+
+        def reconstruct_snapshots(frames):
+            committed = []
+            final_acc = ''
+            snaps = []
+            for m in frames:
+                partial = ''
+                for t in m.get('tokens', []):
+                    txt = t.get('text', '')
+                    if txt in ('<end>', '<fin>'):
+                        if final_acc.strip():
+                            committed.append(final_acc.strip())
+                        final_acc = ''
+                        continue
+                    if t.get('is_final'):
+                        final_acc += txt
+                    else:
+                        partial += txt
+                if m.get('finished'):
+                    if final_acc.strip():
+                        committed.append(final_acc.strip())
+                    final_acc = ''
+                    snaps.append(''.join(committed))
+                else:
+                    full = ''.join(committed) + (final_acc + partial).strip()
+                    if full:
+                        snaps.append(full)
+            return snaps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = main.Database(root / 'studio.sqlite3')
+            db.save('settings', {'id': 'main', 'password_hash': main.password_hash('pw-test')})
+            auth_obj = main.Auth(db)
+            api_key = auth_obj.key('raft-voice-continuous')['key']
+            llm_rt = LlmRuntime(lambda: db.get('settings', 'main'), data_dir=root)
+            llm_rt.handle = {'state': 'ready', 'endpoint': 'ep-l4-ready'}
+            colab_calls = []
+
+            async def fake_local_asr(method, path, *, payload=None, timeout_s=15.0):
+                return 200, {'ok': True, 'text': decode_tagged_pcm((payload or {}).get('pcm_b64', ''))}
+
+            async def fake_colab_proxy(method, path, *, payload=None, **kw):
+                colab_calls.append((method, path))
+                return 200, {}, b'{"ok":true,"text":"should-not-be-called"}'
+
+            llm_rt.proxy_http = fake_colab_proxy
+
+            with (
+                patch.dict(os.environ, {'DRAWING_ASR_PRIMARY': 'local'}),
+                patch.object(main, 'ASR_PARTIAL_INTERVAL_SEC', 0.0),
+                patch.object(main, 'db', db),
+                patch.object(main, 'auth', auth_obj),
+                patch.object(main, 'llm_runtime', llm_rt),
+                patch.object(main, '_resolve_local_asr_endpoint', return_value=('/tmp/fake.sock', 'http://local-asr')),
+                patch.object(main, '_request_local_asr', side_effect=fake_local_asr),
+            ):
+                client = TestClient(main.app)
+                # Stream 13s continuous multi-clause speech in tap mode (max_endpoint_delay_ms=3000)
+                with client.websocket_connect(
+                    '/api/asr/soniox/ws',
+                    headers={'Authorization': f'Bearer {api_key}'},
+                ) as ws:
+                    ws.send_text(json.dumps({
+                        'api_key': api_key,
+                        'sample_rate': 16000,
+                        'num_channels': 1,
+                        'enable_endpoint_detection': True,
+                        'max_endpoint_delay_ms': 3000,
+                    }))
+                    for tid in range(1, 5):
+                        for _ in range(4):
+                            ws.send_bytes(make_voiced_200ms(tid))
+                        _time.sleep(0.005)
+                    ws.send_bytes(make_silence_ms(920))
+                    _time.sleep(0.02)
+                    for tid in range(5, 14):
+                        for _ in range(4):
+                            ws.send_bytes(make_voiced_200ms(tid))
+                        _time.sleep(0.005)
+                    ws.send_bytes(make_silence_ms(360))
+                    _time.sleep(0.02)
+                    for tid in range(14, 17):
+                        for _ in range(4):
+                            ws.send_bytes(make_voiced_200ms(tid))
+                        _time.sleep(0.005)
+                    ws.send_text('')
+                    frames = []
+                    while True:
+                        msg = json.loads(ws.receive_text())
+                        frames.append(msg)
+                        if msg.get('finished'):
+                            break
+
+                snaps = reconstruct_snapshots(frames)
+                self.assertGreater(len(snaps), 4)
+                for idx in range(1, len(snaps)):
+                    self.assertTrue(
+                        snaps[idx].startswith(snaps[idx - 1]),
+                        f'Old speech overwritten: {snaps[idx - 1]!r} -> {snaps[idx]!r}',
+                    )
+                self.assertEqual(snaps[-1], ''.join(f'句{t}' for t in range(1, 17)))
+                # Confirm 0 Colab calls even when Colab state == ready
+                self.assertEqual(len(colab_calls), 0)
 
 
 if __name__ == '__main__':
