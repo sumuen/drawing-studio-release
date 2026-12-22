@@ -235,6 +235,8 @@ async def lifespan(app):
     )
     tasks = Tasks(db, runtime, comfy, drive, workflows, emit, gallery=gallery, sync_model=sync_model)
     await tasks.start()
+    if llm_runtime.handle.get('state') == 'ready' and llm_runtime.handle.get('endpoint'):
+        llm_runtime._schedule_prewarm()
     watchdog = spawn(idle_watchdog())
     yield
     watchdog.cancel()
@@ -2426,7 +2428,7 @@ def _resolve_qwen_asr_language(language_hints) -> str | None:
 async def asr_sidecar_health():
     from .runtime import AdapterError
     rt = _get_llm_runtime()
-    if rt.handle.get('state') != 'ready':
+    if not await rt.ensure_ready():
         return JSONResponse(
             {'ok': False, 'status': 'llm_not_ready', 'message': 'Colab GPU 运行时未就绪'},
             status_code=503,
@@ -2452,6 +2454,14 @@ async def soniox_asr_websocket(websocket: WebSocket):
         return
 
     await websocket.accept()
+    rt_warm = _get_llm_runtime()
+    if (
+        rt_warm is not None
+        and rt_warm.handle.get('state') == 'ready'
+        and len(rt_warm._proxy_idle) < 2
+        and 'proxy_http' not in rt_warm.__dict__
+    ):
+        rt_warm._schedule_prewarm()
     send_lock = asyncio.Lock()
     seq_counter = 0
 
@@ -2502,7 +2512,7 @@ async def soniox_asr_websocket(websocket: WebSocket):
         return
 
     rt = _get_llm_runtime()
-    if rt.handle.get('state') != 'ready':
+    if not await rt.ensure_ready():
         await send_json_frame({
             'error_code': 503,
             'error_type': 'service_unavailable',
@@ -2539,8 +2549,9 @@ async def soniox_asr_websocket(websocket: WebSocket):
     committed_utterances: set[int] = set()
     utterance_index = 1
     finish_requested = False
+    partial_task: asyncio.Task | None = None
 
-    async def transcribe_pcm_segment(pcm_payload: bytes) -> str:
+    async def transcribe_pcm_segment(pcm_payload: bytes, *, timeout_s: float = 25.0) -> str:
         if len(pcm_payload) < mono_frame_bytes * 2:
             return ''
         req_body = {
@@ -2552,7 +2563,7 @@ async def soniox_asr_websocket(websocket: WebSocket):
             'POST',
             '/transcribe',
             payload=req_body,
-            timeout=35.0,
+            timeout=timeout_s,
             port=ASR_SIDECAR_PORT,
         )
         resp_obj = json.loads(raw_resp.decode('utf-8')) if raw_resp else {}
@@ -2561,27 +2572,43 @@ async def soniox_asr_websocket(websocket: WebSocket):
             raise AdapterError(f'Colab ASR error: {err_detail}')
         return str(resp_obj.get('text') or '').strip()
 
+    async def _run_partial_preview(seg_idx: int, pcm_payload: bytes):
+        if finish_requested or not job_queue.empty() or seg_idx in committed_utterances or seg_idx != utterance_index:
+            return
+        try:
+            partial_text = await transcribe_pcm_segment(pcm_payload, timeout_s=8.0)
+        except (Exception, asyncio.CancelledError) as exc:
+            log.debug('ASR partial preview skipped: %s', exc)
+            return
+        if (
+            partial_text
+            and not finish_requested
+            and job_queue.empty()
+            and seg_idx not in committed_utterances
+            and seg_idx == utterance_index
+        ):
+            await send_json_frame({
+                'seq': next_seq(),
+                'tokens': [{'text': partial_text, 'is_final': False}],
+            })
+
+    def maybe_launch_partial(seg_idx: int, preview_slice: bytes):
+        nonlocal partial_task
+        if finish_requested or not job_queue.empty():
+            return
+        if partial_task is not None and not partial_task.done():
+            return
+        if 'proxy_http' not in rt.__dict__ and not rt._proxy_idle:
+            rt._schedule_prewarm()
+            return
+        partial_task = asyncio.create_task(_run_partial_preview(seg_idx, preview_slice))
+
     async def transcription_worker():
         try:
             while True:
                 kind, seg_idx, pcm_payload = await job_queue.get()
                 if kind == 'STOP':
                     return
-                if kind == 'PARTIAL':
-                    if finish_requested or not job_queue.empty() or seg_idx in committed_utterances or seg_idx != utterance_index:
-                        continue
-                    try:
-                        partial_text = await transcribe_pcm_segment(pcm_payload)
-                    except Exception as exc:
-                        log.debug('ASR partial preview skipped: %s', exc)
-                        continue
-                    if partial_text and not finish_requested and seg_idx not in committed_utterances and seg_idx == utterance_index:
-                        await send_json_frame({
-                            'seq': next_seq(),
-                            'tokens': [{'text': partial_text, 'is_final': False}],
-                        })
-                    continue
-
                 if kind == 'COMMIT':
                     committed_utterances.add(seg_idx)
                     try:
@@ -2674,7 +2701,7 @@ async def soniox_asr_websocket(websocket: WebSocket):
             ):
                 last_partial_wall = now_wall
                 preview_slice = bytes(hold_buf[-sample_rate * 2 * 14:])
-                job_queue.put_nowait(('PARTIAL', utterance_index, preview_slice))
+                maybe_launch_partial(utterance_index, preview_slice)
             if hold_ms >= ASR_MAX_SEGMENT_MS:
                 segment = bytes(hold_buf)
                 hold_buf.clear()
@@ -2736,7 +2763,7 @@ async def soniox_asr_websocket(websocket: WebSocket):
         ):
             last_partial_wall = now_wall
             preview_slice = bytes(speech_buf[-sample_rate * 2 * 14:])
-            job_queue.put_nowait(('PARTIAL', utterance_index, preview_slice))
+            maybe_launch_partial(utterance_index, preview_slice)
 
         if (trailing_silence_ms >= endpoint_delay_ms and speech_voiced_ms >= 120) or speech_total_ms >= ASR_MAX_SEGMENT_MS:
             segment = bytes(speech_buf)
@@ -2849,6 +2876,12 @@ async def soniox_asr_websocket(websocket: WebSocket):
             await websocket.close(code=1000)
         except Exception:
             pass
+        if partial_task is not None and not partial_task.done():
+            _, pend_p = await asyncio.wait({partial_task}, timeout=2.0)
+            for p_t in pend_p:
+                p_t.cancel()
+            if pend_p:
+                await asyncio.gather(*pend_p, return_exceptions=True)
 
 
 def api_error(message, code, status):

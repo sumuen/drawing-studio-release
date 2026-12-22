@@ -477,5 +477,201 @@ class OpenAiRoutesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('llm', r_cu.json()['scopes'])
 
 
+class AsrAndProxyStabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_proxy_preserves_valid_token_and_keeps_warm_ws_across_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cred = _write_colab_cred(root)
+            rt = LlmRuntime(lambda: {'colab_credentials_file': str(cred)}, data_dir=root)
+
+            rt._proxy({
+                'endpoint': 'ep-l4-1',
+                'runtimeProxyInfo': {'url': 'https://colab-proxy.example/', 'token': 'tok-initial', 'tokenExpiresInSeconds': 3600},
+            })
+            self.assertEqual(rt.handle['proxy_token'], 'tok-initial')
+            first_exp = rt.handle['proxy_expires_at']
+
+            # Subsequent 30s status() poll with a newly minted token must preserve tok-initial while >600s remain
+            rt._proxy({
+                'endpoint': 'ep-l4-1',
+                'runtimeProxyInfo': {'url': 'https://colab-proxy.example/', 'token': 'tok-rotated-30s', 'tokenExpiresInSeconds': 3600},
+            })
+            self.assertEqual(rt.handle['proxy_token'], 'tok-initial')
+            self.assertEqual(rt.handle['proxy_expires_at'], first_exp)
+
+            # Near expiry (<600s remaining), _proxy rotates the token
+            rt.handle['proxy_expires_at'] = main.time.time() + 120.0
+            rt._proxy({
+                'endpoint': 'ep-l4-1',
+                'runtimeProxyInfo': {'url': 'https://colab-proxy.example/', 'token': 'tok-refreshed', 'tokenExpiresInSeconds': 3600},
+            })
+            self.assertEqual(rt.handle['proxy_token'], 'tok-refreshed')
+
+            # Open warm WebSocket on same URL stays alive when token refreshes
+            class _OpenWs:
+                closed = False
+                close_code = None
+
+                async def close(self):
+                    self.closed = True
+
+            open_ws = _OpenWs()
+            rt._proxy_idle.append({
+                'kid': 'kid-warm-1',
+                'ws': open_ws,
+                'ws_cm': None,
+                'session': 'sess-1',
+                'url': 'https://colab-proxy.example',
+                'token': 'tok-initial',
+                'verified_at': main.time.monotonic(),
+            })
+            slot = await rt._acquire_proxy_slot('https://colab-proxy.example', 'tok-refreshed')
+            self.assertIs(slot['ws'], open_ws)
+            self.assertFalse(open_ws.closed)
+            self.assertEqual(slot['token'], 'tok-refreshed')
+            ensured = await rt._ensure_slot_ws(slot, 'https://colab-proxy.example', 'tok-refreshed')
+            self.assertIs(ensured, open_ws)
+
+    async def test_schedule_close_proxy_pool_deletes_non_control_remote_kernels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = LlmRuntime(lambda: {}, data_dir=root)
+            rt.handle = {
+                'state': 'ready',
+                'endpoint': 'ep-l4-1',
+                'proxy_url': 'https://colab-proxy.example',
+                'proxy_token': 'tok-1',
+            }
+            rt._control_kernel_id = 'kid-ctrl'
+            rt._proxy_all = {'kid-ctrl', 'kid-proxy-1', 'kid-proxy-2'}
+            deleted = []
+
+            class _FakeDelClient:
+                is_closed = False
+
+                async def delete(self, url, **kw):
+                    deleted.append(url.rsplit('/', 1)[-1])
+                    return httpx.Response(204)
+
+                async def aclose(self):
+                    self.is_closed = True
+
+            rt._proxy_http_client = _FakeDelClient()
+            rt._schedule_close_proxy_pool()
+            await asyncio.sleep(0.05)
+            self.assertEqual(sorted(deleted), ['kid-proxy-1', 'kid-proxy-2'])
+
+    async def test_ensure_ready_auto_heals_transient_disconnected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cred = _write_colab_cred(root)
+            rt = LlmRuntime(lambda: {'colab_credentials_file': str(cred)}, data_dir=root)
+            rt.handle = {
+                'state': 'disconnected',
+                'engine': 'ninfer',
+                'endpoint': 'ep-l4-live',
+                'proxy_url': 'https://colab-proxy.example',
+                'proxy_token': 'tok-1',
+                'proxy_expires_at': main.time.time() + 3000,
+                'model_alias': 'muse-glimmer',
+            }
+
+            async def fake_assignments(account_id=None):
+                return [{
+                    'endpoint': 'ep-l4-live',
+                    'runtimeProxyInfo': {'url': 'https://colab-proxy.example', 'token': 'tok-1', 'tokenExpiresInSeconds': 3600},
+                }]
+
+            async def fake_execute(code, **kw):
+                return {
+                    'stdout': 'LLM_HEALTH:' + json.dumps({'ok': True, 'models': ['muse-glimmer'], 'memory': '21994, 23034'}) + '\n',
+                    'stderr': '',
+                    'executionError': None,
+                }
+
+            rt._assignments = fake_assignments
+            rt.execute = fake_execute
+            self.assertTrue(await rt.ensure_ready())
+            self.assertEqual(rt.handle['state'], 'ready')
+
+    def test_soniox_ws_finish_not_blocked_by_slow_partial(self):
+        from starlette.testclient import TestClient
+        import array as _array
+        import base64 as _b64
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = main.Database(root / 'studio.sqlite3')
+            db.save('settings', {'id': 'main', 'password_hash': main.password_hash('pw-test')})
+            auth_obj = main.Auth(db)
+            api_key = auth_obj.key('raft-voice')['key']
+            llm_rt = LlmRuntime(lambda: db.get('settings', 'main'), data_dir=root)
+            llm_rt.handle = {
+                'state': 'ready',
+                'endpoint': 'ep-l4-asr',
+                'proxy_url': 'https://colab-proxy.example',
+                'proxy_token': 'tok-asr',
+                'proxy_expires_at': _time.time() + 3600,
+            }
+
+            call_idx = 0
+            partial_started = asyncio.Event()
+
+            async def fake_proxy_http(method, path, *, payload=None, query=None, headers=None, timeout=300.0, port=None):
+                nonlocal call_idx
+                call_idx += 1
+                if call_idx == 1:
+                    # Simulate a slow PARTIAL preview (1.8s)
+                    partial_started.set()
+                    await asyncio.sleep(1.8)
+                    body = json.dumps({'ok': True, 'text': '预览半句'}).encode('utf-8')
+                    return 200, {}, body
+                # Second call is FINISH -> returns immediately (20ms)
+                await asyncio.sleep(0.02)
+                body = json.dumps({'ok': True, 'text': '完整语音识别结果'}).encode('utf-8')
+                return 200, {}, body
+
+            llm_rt.proxy_http = fake_proxy_http
+
+            # Build 900ms of voiced 16kHz mono PCM16 (>700ms hold_ms to trigger PARTIAL)
+            tone_frame = _array.array('h', [2200 if (i % 20) < 10 else -2200 for i in range(320)]).tobytes()
+
+            with (
+                patch.object(main, 'db', db),
+                patch.object(main, 'auth', auth_obj),
+                patch.object(main, 'llm_runtime', llm_rt),
+            ):
+                client = TestClient(main.app)
+                with client.websocket_connect(
+                    '/api/asr/soniox/ws',
+                    headers={'Authorization': f'Bearer {api_key}'},
+                ) as ws:
+                    ws.send_text(json.dumps({
+                        'api_key': api_key,
+                        'sample_rate': 16000,
+                        'num_channels': 1,
+                        'enable_endpoint_detection': False,
+                        'language_hints': ['zh'],
+                    }))
+                    for _ in range(45):
+                        ws.send_bytes(tone_frame)
+                    _time.sleep(0.05)
+                    t_stop = _time.monotonic()
+                    ws.send_text('')  # FINISH
+                    frames = []
+                    while True:
+                        msg = json.loads(ws.receive_text())
+                        frames.append(msg)
+                        if msg.get('finished'):
+                            break
+                    elapsed = _time.monotonic() - t_stop
+
+            # FINISH must NOT wait 1.8s for the slow PARTIAL!
+            self.assertLess(elapsed, 0.8, f'FINISH was blocked by PARTIAL ({elapsed:.2f}s)')
+            final_tokens = [tok['text'] for f in frames if f.get('finished') for tok in f.get('tokens', [])]
+            self.assertEqual(final_tokens, ['完整语音识别结果'])
+
+
 if __name__ == '__main__':
     unittest.main()

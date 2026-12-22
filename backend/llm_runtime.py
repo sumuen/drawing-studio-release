@@ -1041,15 +1041,26 @@ class LlmRuntime:
                 pass
             return dict(self._quota) if (self._quota and self._quota.get('account_id') in (None, aid)) else None
 
-    def _proxy(self, assignment: dict):
+    def _proxy(self, assignment: dict, *, force_token: bool = False):
         p = assignment.get('runtimeProxyInfo') or {}
         if not p.get('url') or not p.get('token'):
             raise AdapterError('Colab实例缺少代理连接信息')
+        new_url = p['url'].rstrip('/')
+        now = time.time()
+        cur_expires = float(self.handle.get('proxy_expires_at') or 0.0)
+        if (
+            not force_token
+            and self.handle.get('endpoint') == assignment['endpoint']
+            and self.handle.get('proxy_url') == new_url
+            and self.handle.get('proxy_token')
+            and cur_expires > now + 600.0
+        ):
+            return
         self._save(
             endpoint=assignment['endpoint'],
-            proxy_url=p['url'].rstrip('/'),
+            proxy_url=new_url,
             proxy_token=p['token'],
-            proxy_expires_at=time.time() + int(p.get('tokenExpiresInSeconds') or 3600),
+            proxy_expires_at=now + int(p.get('tokenExpiresInSeconds') or 3600),
         )
 
     async def _connection(self) -> tuple[str, str]:
@@ -1631,6 +1642,44 @@ class LlmRuntime:
                 pass
             return await self.status()
 
+    async def _run_health_probe_code(self, code: str) -> dict:
+        if 'execute' not in self.__dict__ and self.handle.get('proxy_url') and self.handle.get('proxy_token'):
+            url = self.handle['proxy_url']
+            token = self.handle['proxy_token']
+            slot = None
+            async with self._proxy_pool_lock:
+                for idx in range(len(self._proxy_idle) - 1, -1, -1):
+                    cand = self._proxy_idle[idx]
+                    if isinstance(cand, dict) and _ws_is_open(cand.get('ws')) and cand.get('url') == url:
+                        slot = self._proxy_idle.pop(idx)
+                        slot['token'] = token
+                        break
+            if slot is not None:
+                healthy = False
+                try:
+                    res = await self._run_proxy_cell_slot(slot, url, token, code, timeout=15.0)
+                    healthy = res.get('executionError') is None
+                    return res
+                except Exception:
+                    healthy = False
+                finally:
+                    await asyncio.shield(self._release_proxy_slot(slot, healthy=healthy, url=url, token=token, allow_prewarm=False))
+        return await self.execute(code, timeout=25, activity=False)
+
+    async def ensure_ready(self) -> bool:
+        st = self.handle.get('state')
+        if st == 'ready':
+            return True
+        if st == 'disconnected' and self.handle.get('endpoint'):
+            self._status_checked = 0.0
+            self._health_checked = 0.0
+            try:
+                await self.status()
+            except Exception:
+                return False
+            return self.handle.get('state') == 'ready'
+        return False
+
     async def status(self) -> dict:
         if self.handle.get('endpoint') and time.monotonic() - self._status_checked > 15 and not self._status_lock.locked():
             async with self._status_lock:
@@ -1658,7 +1707,7 @@ class LlmRuntime:
                                     "except Exception: pass\n"
                                     "print('LLM_HEALTH:'+json.dumps({'ok':_ok,'models':_models,'memory':subprocess.getoutput('nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits')}))"
                                 )
-                                result = await self.execute(code, timeout=20, activity=False)
+                                result = await self._run_health_probe_code(code)
                                 line = next((x[len('LLM_HEALTH:'):] for x in result['stdout'].splitlines() if x.startswith('LLM_HEALTH:')), None)
                                 health = json.loads(line) if line and not result.get('executionError') else {}
                                 if health.get('ok'):
@@ -1684,10 +1733,12 @@ class LlmRuntime:
                                 except (KeyError, ValueError, IndexError):
                                     pass
                                 self._save(**patch)
+                                if health.get('ok') and 'execute' not in self.__dict__ and len(self._proxy_idle) < 2:
+                                    self._schedule_prewarm()
                             except AdapterError as exc:
                                 self._health_failures += 1
                                 log.warning('LLM Jupyter health check failed (%d): %s', self._health_failures, exc)
-                                if self.handle.get('state') == 'ready' and self._health_failures < 2:
+                                if self.handle.get('state') == 'ready' and self._health_failures < 3:
                                     self._health_checked = time.monotonic() - 20
                                 else:
                                     if self._mark_disconnected('LLM Jupyter 控制通道不可达'):
@@ -1767,8 +1818,9 @@ class LlmRuntime:
             async with self._proxy_pool_lock:
                 for idx in range(len(self._proxy_idle) - 1, -1, -1):
                     cand = self._proxy_idle[idx]
-                    if isinstance(cand, dict) and _ws_is_open(cand.get('ws')) and cand.get('url') == url and cand.get('token') == token:
+                    if isinstance(cand, dict) and _ws_is_open(cand.get('ws')) and cand.get('url') == url:
                         slot = self._proxy_idle.pop(idx)
+                        slot['token'] = token
                         break
             if slot is not None:
                 healthy = False
@@ -1946,17 +1998,47 @@ class LlmRuntime:
         if prewarm and not prewarm.done():
             prewarm.cancel()
         idle = list(self._proxy_idle)
+        remote_kids = [
+            kid for kid in self._proxy_all
+            if kid and kid != self._control_kernel_id
+        ]
+        url = self.handle.get('proxy_url')
+        token = self.handle.get('proxy_token')
         self._proxy_idle.clear()
         self._proxy_all.clear()
         client = self._proxy_http_client
         self._proxy_http_client = None
         self._proxy_http_loop = None
-        if idle or client is not None:
+        if idle or client is not None or (remote_kids and url and token):
             try:
                 loop = asyncio.get_running_loop()
                 async def _cleanup():
                     for s in idle:
                         await self._close_slot_ws(s)
+                    if remote_kids and isinstance(url, str) and url.startswith(('http://', 'https://')) and token:
+                        del_client = client if (client is not None and not getattr(client, 'is_closed', False) and hasattr(client, 'delete')) else None
+                        own_del_client = del_client is None
+                        if own_del_client:
+                            del_client = httpx.AsyncClient(timeout=5.0)
+                        params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
+                        headers = {'X-Colab-Client-Agent': 'colab-cli', 'X-Colab-Runtime-Proxy-Token': token}
+                        try:
+                            for kid in remote_kids:
+                                try:
+                                    await del_client.delete(
+                                        url + '/api/kernels/' + quote(str(kid), safe=''),
+                                        params=params,
+                                        headers=headers,
+                                        timeout=5.0,
+                                    )
+                                except Exception:
+                                    pass
+                        finally:
+                            if own_del_client:
+                                try:
+                                    await del_client.aclose()
+                                except Exception:
+                                    pass
                     if client is not None and not getattr(client, 'is_closed', False):
                         try:
                             await client.aclose()
@@ -2028,7 +2110,8 @@ class LlmRuntime:
         if self._prewarm_task is not None and not self._prewarm_task.done():
             return
         cfg_parallel = int((self._config or {}).get('parallel') or 1)
-        goal = min(MAX_PROXY_KERNELS, max(1, int(target_count or cfg_parallel)))
+        default_goal = max(2, cfg_parallel)
+        goal = min(MAX_PROXY_KERNELS, max(1, int(target_count if target_count is not None else default_goal)))
 
         async def _worker():
             try:
@@ -2077,8 +2160,12 @@ class LlmRuntime:
                 else {'kid': str(cand), 'ws': None, 'ws_cm': None, 'session': uuid.uuid4().hex, 'url': url, 'token': token, 'verified_at': 0.0}
             )
             kid = slot['kid']
-            same_conn = slot.get('url') == url and slot.get('token') == token
-            if same_conn and (_ws_is_open(slot.get('ws')) or (time.monotonic() - float(slot.get('verified_at') or 0.0)) < PROXY_KERNEL_VERIFIED_TTL):
+            same_url = slot.get('url') == url
+            same_conn = same_url and slot.get('token') == token
+            if same_url and _ws_is_open(slot.get('ws')):
+                slot['token'] = token
+                return slot
+            if same_conn and (time.monotonic() - float(slot.get('verified_at') or 0.0)) < PROXY_KERNEL_VERIFIED_TTL:
                 return slot
             if not same_conn:
                 await self._close_slot_ws(slot)
@@ -2105,7 +2192,8 @@ class LlmRuntime:
 
     async def _ensure_slot_ws(self, slot: dict, url: str, token: str):
         ws = slot.get('ws')
-        if _ws_is_open(ws) and slot.get('url') == url and slot.get('token') == token:
+        if _ws_is_open(ws) and slot.get('url') == url:
+            slot['token'] = token
             return ws
         await self._close_slot_ws(slot)
         params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
@@ -2159,9 +2247,10 @@ class LlmRuntime:
                 pass
             async with self._proxy_pool_lock:
                 self._proxy_all.discard(kid)
-                pool_empty = not self._proxy_idle
-            if allow_prewarm and pool_empty and self.handle.get('state') == 'ready':
-                self._schedule_prewarm(1)
+                min_goal = min(MAX_PROXY_KERNELS, max(2, int((self._config or {}).get('parallel') or 1)))
+                need_replenish = len(self._proxy_idle) < min_goal
+            if allow_prewarm and need_replenish and self.handle.get('state') == 'ready':
+                self._schedule_prewarm()
             return
 
         if isinstance(slot, dict) and slot.get('ws') is not None and not _ws_is_open(slot.get('ws')):
@@ -2305,7 +2394,7 @@ class LlmRuntime:
         return port if 1 <= port <= 65535 else 18080
 
     async def proxy_http(self, method: str, path: str, *, payload: dict | None = None, query: dict | None = None, headers: dict | None = None, timeout: float = 300.0, port: int | None = None) -> tuple[int, dict, bytes]:
-        if self.handle.get('state') != 'ready':
+        if not await self.ensure_ready():
             raise AdapterError('大模型服务未就绪，请先在「大模型」页启动 GPU')
         self.touch_activity()
         self._active_requests += 1
@@ -2405,7 +2494,7 @@ class LlmRuntime:
 
     async def open_stream(self, method: str, path: str, *, payload: dict | None = None, headers: dict | None = None, timeout: float = 600.0):
         """Start streaming an OpenAI request via keep-alive proxy WS; returns (status, content_type, _StreamBody)."""
-        if self.handle.get('state') != 'ready':
+        if not await self.ensure_ready():
             raise AdapterError('大模型服务未就绪，请先在「大模型」页启动 GPU')
 
         url, token = await self._connection()
