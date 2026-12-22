@@ -13,6 +13,7 @@ import math
 import mimetypes
 import os
 import secrets
+import stat
 import sys
 import time
 import uuid
@@ -2354,6 +2355,11 @@ ASR_SIDECAR_PORT = 8782
 ASR_MAX_SEGMENT_MS = 25000
 ASR_PARTIAL_INTERVAL_SEC = 1.35
 ASR_FALLBACK_WINDOW_BYTES = 16000 * 2 * 16  # ~16s at 16 kHz mono pcm_s16le
+LOCAL_ASR_CONNECT_TIMEOUT = 1.2
+COLAB_ASR_FINAL_TIMEOUT_WITH_FALLBACK = 6.5
+COLAB_ASR_PARTIAL_TIMEOUT_WITH_FALLBACK = 3.5
+_local_asr_client = None
+_local_asr_client_key = None
 _ISO_TO_QWEN_ASR_LANG = {
     'yue': 'Cantonese',
     'ja': 'Japanese',
@@ -2424,21 +2430,118 @@ def _resolve_qwen_asr_language(language_hints) -> str | None:
     return None
 
 
+def _resolve_local_asr_endpoint() -> tuple[str | None, str]:
+    explicit_url = (os.environ.get('DRAWING_LOCAL_ASR_URL') or '').strip().rstrip('/')
+    if explicit_url:
+        return None, explicit_url
+    raw_uds = os.environ.get('DRAWING_LOCAL_ASR_UDS')
+    if raw_uds is not None:
+        uds_candidates = [raw_uds.strip()] if raw_uds.strip() else []
+    else:
+        uds_candidates = [str(DATA / 'local-asr.sock')]
+    for cand in uds_candidates:
+        try:
+            if stat.S_ISSOCK(os.stat(cand).st_mode):
+                return cand, 'http://local-asr'
+        except OSError:
+            continue
+    return None, ''
+
+
+async def _request_local_asr(
+    method: str,
+    path: str,
+    *,
+    payload: dict | None = None,
+    timeout_s: float = 15.0,
+) -> tuple[int, dict] | None:
+    global _local_asr_client, _local_asr_client_key
+    import httpx
+
+    uds_path, base_url = _resolve_local_asr_endpoint()
+    if not base_url:
+        return None
+    loop = asyncio.get_running_loop()
+    cache_key = (id(loop), uds_path, base_url)
+    if (
+        _local_asr_client is None
+        or getattr(_local_asr_client, 'is_closed', False)
+        or _local_asr_client_key != cache_key
+    ):
+        if _local_asr_client is not None and not getattr(_local_asr_client, 'is_closed', False):
+            try:
+                await _local_asr_client.aclose()
+            except Exception:
+                pass
+        transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
+        _local_asr_client = httpx.AsyncClient(
+            transport=transport,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60.0),
+        )
+        _local_asr_client_key = cache_key
+
+    req_timeout = httpx.Timeout(float(timeout_s), connect=LOCAL_ASR_CONNECT_TIMEOUT)
+    try:
+        resp = await _local_asr_client.request(
+            method.upper(),
+            base_url + path,
+            json=payload,
+            timeout=req_timeout,
+        )
+        parsed = resp.json() if resp.content else {}
+        return resp.status_code, (parsed if isinstance(parsed, dict) else {'ok': False})
+    except Exception:
+        bad_client = _local_asr_client
+        _local_asr_client = None
+        _local_asr_client_key = None
+        if bad_client is not None and not getattr(bad_client, 'is_closed', False):
+            try:
+                await bad_client.aclose()
+            except Exception:
+                pass
+        raise
+
+
 @app.get('/api/asr/health')
 async def asr_sidecar_health():
     from .runtime import AdapterError
     rt = _get_llm_runtime()
-    if not await rt.ensure_ready():
-        return JSONResponse(
-            {'ok': False, 'status': 'llm_not_ready', 'message': 'Colab GPU 运行时未就绪'},
-            status_code=503,
-        )
+    colab_error = None
+    if await rt.ensure_ready():
+        try:
+            status_code, _, raw_bytes = await rt.proxy_http('GET', '/health', timeout=4.5, port=ASR_SIDECAR_PORT)
+            payload = json.loads(raw_bytes.decode('utf-8')) if raw_bytes else {'ok': False}
+            if status_code == 200 and isinstance(payload, dict) and payload.get('ok'):
+                return JSONResponse({**payload, 'tier': 'colab-gpu'}, status_code=200)
+            colab_error = payload.get('error') or f'HTTP {status_code}'
+        except (AdapterError, ValueError, TimeoutError) as exc:
+            colab_error = str(exc)
+
     try:
-        status_code, _, raw_bytes = await rt.proxy_http('GET', '/health', timeout=12.0, port=ASR_SIDECAR_PORT)
-        payload = json.loads(raw_bytes.decode('utf-8')) if raw_bytes else {'ok': False}
-        return JSONResponse(payload, status_code=status_code)
-    except (AdapterError, ValueError) as exc:
-        return JSONResponse({'ok': False, 'status': 'asr_unreachable', 'error': str(exc)}, status_code=503)
+        local_res = await _request_local_asr('GET', '/health', timeout_s=3.0)
+    except Exception as exc:
+        local_res = (503, {'ok': False, 'error': str(exc)})
+
+    if local_res is not None:
+        local_code, local_payload = local_res
+        if local_code == 200 and local_payload.get('ok'):
+            return JSONResponse(
+                {
+                    **local_payload,
+                    'tier': 'local-cpu-fallback',
+                    'colab_state': rt.handle.get('state'),
+                    'colab_error': colab_error,
+                },
+                status_code=200,
+            )
+
+    if colab_error:
+        return JSONResponse({'ok': False, 'status': 'asr_unreachable', 'error': colab_error}, status_code=503)
+    return JSONResponse(
+        {'ok': False, 'status': 'llm_not_ready', 'message': 'Colab GPU 运行时未就绪且本地 ASR 兜底未启用'},
+        status_code=503,
+    )
 
 
 @app.websocket('/api/asr/soniox/ws')
@@ -2512,7 +2615,9 @@ async def soniox_asr_websocket(websocket: WebSocket):
         return
 
     rt = _get_llm_runtime()
-    if not await rt.ensure_ready():
+    colab_ready = await rt.ensure_ready()
+    has_local_fallback = bool(_resolve_local_asr_endpoint()[1])
+    if not colab_ready and not has_local_fallback:
         await send_json_frame({
             'error_code': 503,
             'error_type': 'service_unavailable',
@@ -2550,8 +2655,15 @@ async def soniox_asr_websocket(websocket: WebSocket):
     utterance_index = 1
     finish_requested = False
     partial_task: asyncio.Task | None = None
+    colab_failed_in_session = False
 
-    async def transcribe_pcm_segment(pcm_payload: bytes, *, timeout_s: float = 25.0) -> str:
+    async def transcribe_pcm_segment(
+        pcm_payload: bytes,
+        *,
+        timeout_s: float = 25.0,
+        is_partial: bool = False,
+    ) -> str:
+        nonlocal colab_failed_in_session
         if len(pcm_payload) < mono_frame_bytes * 2:
             return ''
         req_body = {
@@ -2559,24 +2671,51 @@ async def soniox_asr_websocket(websocket: WebSocket):
             'sample_rate': sample_rate,
             'language': asr_language,
         }
-        status_code, _, raw_resp = await rt.proxy_http(
-            'POST',
-            '/transcribe',
-            payload=req_body,
-            timeout=timeout_s,
-            port=ASR_SIDECAR_PORT,
-        )
-        resp_obj = json.loads(raw_resp.decode('utf-8')) if raw_resp else {}
-        if status_code != 200 or not resp_obj.get('ok'):
-            err_detail = resp_obj.get('error') or f'HTTP {status_code}'
-            raise AdapterError(f'Colab ASR error: {err_detail}')
-        return str(resp_obj.get('text') or '').strip()
+        local_available = bool(_resolve_local_asr_endpoint()[1])
+        if not colab_failed_in_session and await rt.ensure_ready():
+            colab_budget = (
+                min(timeout_s, COLAB_ASR_PARTIAL_TIMEOUT_WITH_FALLBACK if is_partial else COLAB_ASR_FINAL_TIMEOUT_WITH_FALLBACK)
+                if local_available
+                else timeout_s
+            )
+            try:
+                status_code, _, raw_resp = await asyncio.wait_for(
+                    rt.proxy_http(
+                        'POST',
+                        '/transcribe',
+                        payload=req_body,
+                        timeout=colab_budget,
+                        port=ASR_SIDECAR_PORT,
+                    ),
+                    timeout=colab_budget + 1.0,
+                )
+                resp_obj = json.loads(raw_resp.decode('utf-8')) if raw_resp else {}
+                if status_code != 200 or not resp_obj.get('ok'):
+                    err_detail = resp_obj.get('error') or f'HTTP {status_code}'
+                    raise AdapterError(f'Colab ASR error: {err_detail}')
+                return str(resp_obj.get('text') or '').strip()
+            except Exception as exc:
+                if not local_available:
+                    if isinstance(exc, AdapterError):
+                        raise
+                    raise AdapterError(f'Colab ASR unreachable: {exc}') from None
+                colab_failed_in_session = True
+                log.warning('Colab ASR failed (%s); failing over to local 270kp Qwen3-ASR', exc)
+
+        local_res = await _request_local_asr('POST', '/transcribe', payload=req_body, timeout_s=timeout_s)
+        if local_res is None:
+            raise AdapterError('Colab ASR unavailable and local fallback not configured')
+        local_code, local_obj = local_res
+        if local_code != 200 or not local_obj.get('ok'):
+            err_detail = local_obj.get('error') or f'HTTP {local_code}'
+            raise AdapterError(f'Local ASR fallback error: {err_detail}')
+        return str(local_obj.get('text') or '').strip()
 
     async def _run_partial_preview(seg_idx: int, pcm_payload: bytes):
         if finish_requested or not job_queue.empty() or seg_idx in committed_utterances or seg_idx != utterance_index:
             return
         try:
-            partial_text = await transcribe_pcm_segment(pcm_payload, timeout_s=8.0)
+            partial_text = await transcribe_pcm_segment(pcm_payload, timeout_s=8.0, is_partial=True)
         except (Exception, asyncio.CancelledError) as exc:
             log.debug('ASR partial preview skipped: %s', exc)
             return
@@ -2598,7 +2737,9 @@ async def soniox_asr_websocket(websocket: WebSocket):
             return
         if partial_task is not None and not partial_task.done():
             return
-        if 'proxy_http' not in rt.__dict__ and not rt._proxy_idle:
+        direct_ready = hasattr(rt, '_direct_wg_peer_ip') and bool(rt._direct_wg_peer_ip(ASR_SIDECAR_PORT))
+        local_only = colab_failed_in_session or rt.handle.get('state') != 'ready'
+        if not direct_ready and not local_only and 'proxy_http' not in rt.__dict__ and not rt._proxy_idle:
             rt._schedule_prewarm()
             return
         partial_task = asyncio.create_task(_run_partial_preview(seg_idx, preview_slice))

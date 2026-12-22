@@ -672,6 +672,202 @@ class AsrAndProxyStabilityTests(unittest.IsolatedAsyncioTestCase):
             final_tokens = [tok['text'] for f in frames if f.get('finished') for tok in f.get('tokens', [])]
             self.assertEqual(final_tokens, ['完整语音识别结果'])
 
+    async def test_direct_wg_fast_path_and_jupyter_ws_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cred = _write_colab_cred(root)
+            wg_env = root / 'colab-wg.env'
+            wg_env.write_text(
+                'COLAB_WG_PEER_IP=10.0.0.41\n'
+                'COLAB_WG_ADDRESS=10.0.0.41/32\n'
+                'COLAB_WG_ENDPOINT=mu.jkingw.com:51820\n'
+                'COLAB_WG_SERVER_PUBKEY=srv-pub\n'
+                'COLAB_WG_PRIVATE_KEY=cli-priv\n',
+                encoding='utf-8',
+            )
+            rt = LlmRuntime(lambda: {'colab_credentials_file': str(cred)}, data_dir=root, wg_env_path=wg_env)
+            rt.handle = {
+                'state': 'ready',
+                'endpoint': 'ep-l4-wg',
+                'port': 8090,
+                'proxy_url': 'https://colab-proxy.example',
+                'proxy_token': 'tok-wg',
+                'proxy_expires_at': main.time.time() + 3600,
+            }
+
+            # Verify _build_boot_config injects wg_* fields without exposing them in public config
+            boot_cfg = await rt._build_boot_config(rt._config)
+            self.assertEqual(boot_cfg['wg_endpoint'], 'mu.jkingw.com:51820')
+            self.assertNotIn('wg_private_key', rt.get_config())
+
+            seen_direct_urls = []
+
+            def fake_transport_ok(request: httpx.Request) -> httpx.Response:
+                seen_direct_urls.append(str(request.url))
+                return httpx.Response(200, json={'ok': True, 'via': 'direct-wg'})
+
+            rt._direct_http_client = httpx.AsyncClient(transport=httpx.MockTransport(fake_transport_ok))
+            rt._direct_http_loop = asyncio.get_running_loop()
+
+            code, _, body = await rt.proxy_http('GET', '/health', port=8782)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body.decode())['via'], 'direct-wg')
+            self.assertEqual(seen_direct_urls, ['http://10.0.0.41:8782/health'])
+
+            # Now simulate Direct-WG tunnel timeout -> must enter cooldown and fall back to Jupyter WS pool
+            await rt._direct_http_client.aclose()
+
+            def fake_transport_fail(request: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectTimeout('wg tunnel unreachable')
+
+            rt._direct_http_client = httpx.AsyncClient(transport=httpx.MockTransport(fake_transport_fail))
+
+            ws_called = 0
+
+            async def fake_acquire_slot(url, token):
+                return {'kid': 'kid-fb', 'ws': object(), 'ws_cm': None, 'session': 's1', 'url': url, 'token': token}
+
+            async def fake_ensure_ws(slot, url, token):
+                nonlocal ws_called
+                ws_called += 1
+
+                class _FakeWs:
+                    def __init__(self):
+                        self._last_msgid = ''
+
+                    async def send(self, raw):
+                        self._last_msgid = json.loads(raw[12:].decode())['header']['msg_id']
+
+                    def __aiter__(self):
+                        msg_id = self._last_msgid
+                        resp_line = 'LLM_HTTP:' + json.dumps({
+                            'status': 200,
+                            'headers': {'content-type': 'application/json'},
+                            'body': json.dumps({'ok': True, 'via': 'jupyter-ws'}).encode().hex(),
+                        })
+                        import base64 as _b64
+                        resp_line = 'LLM_HTTP:' + json.dumps({
+                            'status': 200,
+                            'headers': {'content-type': 'application/json'},
+                            'body': _b64.b64encode(json.dumps({'ok': True, 'via': 'jupyter-ws'}).encode()).decode(),
+                        }) + '\n'
+                        frames = [
+                            json.dumps({'parent_header': {'msg_id': msg_id}, 'header': {'msg_type': 'stream'}, 'content': {'name': 'stdout', 'text': resp_line}}),
+                            json.dumps({'parent_header': {'msg_id': msg_id}, 'header': {'msg_type': 'execute_reply'}, 'content': {'status': 'ok'}}),
+                            json.dumps({'parent_header': {'msg_id': msg_id}, 'header': {'msg_type': 'status'}, 'content': {'execution_state': 'idle'}}),
+                        ]
+
+                        async def _gen():
+                            for fr in frames:
+                                yield fr
+
+                        return _gen()
+
+                return _FakeWs()
+
+            async def fake_release_slot(slot, **kw):
+                return None
+
+            rt._acquire_proxy_slot = fake_acquire_slot
+            rt._ensure_slot_ws = fake_ensure_ws
+            rt._release_proxy_slot = fake_release_slot
+
+            code_fb, _, body_fb = await rt.proxy_http('GET', '/health', port=8782)
+            self.assertEqual(code_fb, 200)
+            self.assertEqual(json.loads(body_fb.decode())['via'], 'jupyter-ws')
+            self.assertEqual(ws_called, 1)
+            self.assertGreater(rt._direct_wg_cooldown_until, main.time.monotonic())
+            await rt._close_proxy_pool()
+
+    def test_asr_health_and_soniox_ws_failover_to_local_cpu_when_colab_offline_or_failing(self):
+        from starlette.testclient import TestClient
+        from .runtime import AdapterError
+        import array as _array
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = main.Database(root / 'studio.sqlite3')
+            db.save('settings', {'id': 'main', 'password_hash': main.password_hash('pw-test')})
+            auth_obj = main.Auth(db)
+            api_key = auth_obj.key('raft-voice-ha')['key']
+            llm_rt = LlmRuntime(lambda: db.get('settings', 'main'), data_dir=root)
+            llm_rt.handle = {'state': 'off'}
+
+            local_calls = []
+
+            async def fake_local_asr(method, path, *, payload=None, timeout_s=15.0):
+                local_calls.append((method, path))
+                if path == '/health':
+                    return 200, {'ok': True, 'status': 'ready', 'backend': '270kp-local-cpu', 'model': 'Qwen/Qwen3-ASR-0.6B'}
+                return 200, {'ok': True, 'text': '本地高可用兜底识别成功'}
+
+            tone_frame = _array.array('h', [2400 if (i % 20) < 10 else -2400 for i in range(320)]).tobytes()
+
+            with (
+                patch.object(main, 'db', db),
+                patch.object(main, 'auth', auth_obj),
+                patch.object(main, 'llm_runtime', llm_rt),
+                patch.object(main, '_resolve_local_asr_endpoint', return_value=('/tmp/fake.sock', 'http://local-asr')),
+                patch.object(main, '_request_local_asr', side_effect=fake_local_asr),
+            ):
+                client = TestClient(main.app)
+                # 1) Colab state='off' -> /api/asr/health returns 200 local-cpu-fallback
+                r_health = client.get('/api/asr/health', headers={'Authorization': f'Bearer {api_key}'})
+                self.assertEqual(r_health.status_code, 200)
+                self.assertEqual(r_health.json()['tier'], 'local-cpu-fallback')
+
+                # 2) Colab state='off' -> /api/asr/soniox/ws succeeds on local fallback
+                with client.websocket_connect(
+                    '/api/asr/soniox/ws',
+                    headers={'Authorization': f'Bearer {api_key}'},
+                ) as ws:
+                    ws.send_text(json.dumps({
+                        'api_key': api_key,
+                        'sample_rate': 16000,
+                        'num_channels': 1,
+                        'enable_endpoint_detection': False,
+                    }))
+                    for _ in range(12):
+                        ws.send_bytes(tone_frame)
+                    ws.send_text('')
+                    frames_off = []
+                    while True:
+                        msg = json.loads(ws.receive_text())
+                        frames_off.append(msg)
+                        if msg.get('finished'):
+                            break
+                tokens_off = [tok['text'] for f in frames_off if f.get('finished') for tok in f.get('tokens', [])]
+                self.assertEqual(tokens_off, ['本地高可用兜底识别成功'])
+
+                # 3) Colab state='ready' but /transcribe raises AdapterError -> seamlessly fails over mid-stream!
+                llm_rt.handle = {'state': 'ready', 'endpoint': 'ep-broken'}
+
+                async def broken_colab_proxy(method, path, **kw):
+                    raise AdapterError('Colab proxy 502')
+
+                llm_rt.proxy_http = broken_colab_proxy
+                with client.websocket_connect(
+                    '/api/asr/soniox/ws',
+                    headers={'Authorization': f'Bearer {api_key}'},
+                ) as ws:
+                    ws.send_text(json.dumps({
+                        'api_key': api_key,
+                        'sample_rate': 16000,
+                        'num_channels': 1,
+                        'enable_endpoint_detection': False,
+                    }))
+                    for _ in range(12):
+                        ws.send_bytes(tone_frame)
+                    ws.send_text('')
+                    frames_failover = []
+                    while True:
+                        msg = json.loads(ws.receive_text())
+                        frames_failover.append(msg)
+                        if msg.get('finished'):
+                            break
+                tokens_fo = [tok['text'] for f in frames_failover if f.get('finished') for tok in f.get('tokens', [])]
+                self.assertEqual(tokens_fo, ['本地高可用兜底识别成功'])
+
 
 if __name__ == '__main__':
     unittest.main()

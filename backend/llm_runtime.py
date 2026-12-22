@@ -53,6 +53,9 @@ REMOTE_PAYLOAD_THRESHOLD_BYTES = 1_500_000
 REMOTE_PAYLOAD_CHUNK_BYTES = 750_000
 STREAM_QUEUE_MAXSIZE = 128
 SSE_KEEPALIVE_INTERVAL = 15.0
+DIRECT_WG_CONNECT_TIMEOUT = 1.6
+DIRECT_WG_COOLDOWN_SECONDS = 20.0
+DIRECT_WG_ALLOWED_PORTS = frozenset({8090, 18080, 8782})
 NINFER_PROFILE_REQUIRED_GPU = {
     'l4_sm89': 'L4',
     'g4_sm120a': 'G4',
@@ -788,6 +791,7 @@ class LlmRuntime:
         data_dir: Path | str | None = None,
         drive=None,
         models_provider=None,
+        wg_env_path: Path | str | None = None,
     ):
         self.settings = settings
         self.emit = emit
@@ -799,6 +803,13 @@ class LlmRuntime:
         self.models_provider = models_provider
         self.oauth = OAuth(settings, 'colab')
         base_data = Path(data_dir or os.environ.get('DRAWING_DATA', str(ROOT / 'data')))
+        self._base_data = base_data
+        if wg_env_path is not None:
+            self._wg_env_path = Path(wg_env_path)
+        elif os.environ.get('DRAWING_COLAB_WG_ENV'):
+            self._wg_env_path = Path(os.environ['DRAWING_COLAB_WG_ENV'])
+        else:
+            self._wg_env_path = base_data.parent / 'config' / 'private' / 'colab-wg.env'
         self.path = base_data / 'llm_runtime.json'
         self.config_path = base_data / 'llm_config.json'
 
@@ -825,6 +836,9 @@ class LlmRuntime:
         self._proxy_all: set[str] = set()
         self._proxy_http_client: httpx.AsyncClient | None = None
         self._proxy_http_loop = None
+        self._direct_http_client: httpx.AsyncClient | None = None
+        self._direct_http_loop = None
+        self._direct_wg_cooldown_until = 0.0
         self._prewarm_task: asyncio.Task | None = None
         self._active_requests = 0
         self._request_count = int(self.handle.get('request_count') or 0)
@@ -1169,6 +1183,13 @@ class LlmRuntime:
             'frp_remote_port': cfg.get('frp_remote_port', 7029),
             'frp_token': cfg.get('frp_token') or None,
         }
+        wg_env = self._read_wg_env()
+        if wg_env.get('COLAB_WG_PRIVATE_KEY') and wg_env.get('COLAB_WG_SERVER_PUBKEY') and wg_env.get('COLAB_WG_ENDPOINT'):
+            boot_cfg['wg_address'] = wg_env.get('COLAB_WG_ADDRESS') or '10.0.0.41/32'
+            boot_cfg['wg_endpoint'] = wg_env['COLAB_WG_ENDPOINT']
+            boot_cfg['wg_server_pubkey'] = wg_env['COLAB_WG_SERVER_PUBKEY']
+            boot_cfg['wg_private_key'] = wg_env['COLAB_WG_PRIVATE_KEY']
+            boot_cfg['wg_preshared_key'] = wg_env.get('COLAB_WG_PRESHARED_KEY') or ''
 
         drive_obj = self.drive() if callable(self.drive) else self.drive
         if cfg.get('use_drive_cache', True) and drive_obj and drive_obj.is_configured() and callable(self.models_provider):
@@ -1965,6 +1986,55 @@ class LlmRuntime:
                 self._kernel_verified_at = 0.0
                 raise AdapterError(f'Jupyter通道失败（{type(exc).__name__}）') from None
 
+    def _read_wg_env(self) -> dict[str, str]:
+        path = self._wg_env_path
+        if not path or not path.is_file():
+            return {}
+        parsed: dict[str, str] = {}
+        try:
+            for raw_line in path.read_text(encoding='utf-8').splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith('#') or '=' not in stripped:
+                    continue
+                key, val = stripped.split('=', 1)
+                clean_val = val.strip()
+                if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in {'"', "'"}:
+                    clean_val = clean_val[1:-1]
+                parsed[key.strip()] = clean_val
+        except OSError:
+            return {}
+        return parsed
+
+    def _direct_wg_peer_ip(self, target_port: int | None = None) -> str | None:
+        if target_port is not None and int(target_port) not in DIRECT_WG_ALLOWED_PORTS:
+            return None
+        if not self.handle.get('endpoint') or self.handle.get('state') != 'ready':
+            return None
+        if time.monotonic() < self._direct_wg_cooldown_until:
+            return None
+        wg_env = self._read_wg_env()
+        peer_ip = wg_env.get('COLAB_WG_PEER_IP') or ''
+        if not peer_ip and wg_env.get('COLAB_WG_ADDRESS'):
+            peer_ip = wg_env['COLAB_WG_ADDRESS'].split('/', 1)[0].strip()
+        return peer_ip or None
+
+    def _get_direct_http_client(self) -> httpx.AsyncClient:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if (
+            self._direct_http_client is None
+            or getattr(self._direct_http_client, 'is_closed', False)
+            or (loop is not None and self._direct_http_loop is not loop)
+        ):
+            self._direct_http_client = httpx.AsyncClient(
+                trust_env=False,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60.0),
+            )
+            self._direct_http_loop = loop
+        return self._direct_http_client
+
     def _get_proxy_http_client(self) -> httpx.AsyncClient:
         try:
             loop = asyncio.get_running_loop()
@@ -2009,12 +2079,21 @@ class LlmRuntime:
         client = self._proxy_http_client
         self._proxy_http_client = None
         self._proxy_http_loop = None
-        if idle or client is not None or (remote_kids and url and token):
+        direct_client = self._direct_http_client
+        self._direct_http_client = None
+        self._direct_http_loop = None
+        self._direct_wg_cooldown_until = 0.0
+        if idle or client is not None or direct_client is not None or (remote_kids and url and token):
             try:
                 loop = asyncio.get_running_loop()
                 async def _cleanup():
                     for s in idle:
                         await self._close_slot_ws(s)
+                    if direct_client is not None and not getattr(direct_client, 'is_closed', False):
+                        try:
+                            await direct_client.aclose()
+                        except Exception:
+                            pass
                     if remote_kids and isinstance(url, str) and url.startswith(('http://', 'https://')) and token:
                         del_client = client if (client is not None and not getattr(client, 'is_closed', False) and hasattr(client, 'delete')) else None
                         own_del_client = del_client is None
@@ -2067,6 +2146,15 @@ class LlmRuntime:
         client = self._proxy_http_client
         self._proxy_http_client = None
         self._proxy_http_loop = None
+        direct_client = self._direct_http_client
+        self._direct_http_client = None
+        self._direct_http_loop = None
+        self._direct_wg_cooldown_until = 0.0
+        if direct_client is not None and not getattr(direct_client, 'is_closed', False):
+            try:
+                await direct_client.aclose()
+            except Exception:
+                pass
         if delete_remote and remote_kids:
             url = self.handle.get('proxy_url')
             token = self.handle.get('proxy_token')
@@ -2400,8 +2488,31 @@ class LlmRuntime:
         self._active_requests += 1
         self._request_count += 1
         try:
-            url, token = await self._connection()
             target_port = int(port) if port is not None else self._upstream_port()
+            direct_ip = self._direct_wg_peer_ip(target_port)
+            if direct_ip:
+                direct_url = f'http://{direct_ip}:{target_port}/' + str(path or '').lstrip('/')
+                try:
+                    d_client = self._get_direct_http_client()
+                    d_resp = await d_client.request(
+                        str(method or 'GET').upper(),
+                        direct_url,
+                        params=query,
+                        json=payload,
+                        headers=headers or {},
+                        timeout=httpx.Timeout(float(timeout), connect=DIRECT_WG_CONNECT_TIMEOUT),
+                    )
+                    resp_headers = {
+                        k: v for k, v in d_resp.headers.items()
+                        if k.lower() in ('content-type', 'cache-control')
+                    }
+                    self.touch_activity()
+                    return d_resp.status_code, resp_headers, d_resp.content
+                except httpx.HTTPError as exc:
+                    self._direct_wg_cooldown_until = time.monotonic() + DIRECT_WG_COOLDOWN_SECONDS
+                    log.info('Direct WG %s:%d unavailable (%s); falling back to Jupyter WS pool', direct_ip, target_port, exc)
+
+            url, token = await self._connection()
             spec = {
                 'method': str(method or 'GET').upper(),
                 'path': path,
@@ -2497,11 +2608,68 @@ class LlmRuntime:
         if not await self.ensure_ready():
             raise AdapterError('大模型服务未就绪，请先在「大模型」页启动 GPU')
 
+        target_port = self._upstream_port()
+        direct_ip = self._direct_wg_peer_ip(target_port)
+        if direct_ip:
+            direct_url = f'http://{direct_ip}:{target_port}/' + str(path or '').lstrip('/')
+            d_resp = None
+            try:
+                d_client = self._get_direct_http_client()
+                d_req = d_client.build_request(
+                    str(method or 'POST').upper(),
+                    direct_url,
+                    json=payload,
+                    headers=headers or {},
+                    timeout=httpx.Timeout(float(timeout), connect=DIRECT_WG_CONNECT_TIMEOUT),
+                )
+                d_resp = await d_client.send(d_req, stream=True)
+                content_type = d_resp.headers.get('content-type', 'text/event-stream; charset=utf-8')
+                self.touch_activity()
+                self._active_requests += 1
+                self._request_count += 1
+                chunk_queue: asyncio.Queue = asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
+
+                async def _direct_pump():
+                    try:
+                        async for chunk in d_resp.aiter_raw():
+                            if chunk:
+                                self.touch_activity()
+                                await chunk_queue.put(chunk)
+                    finally:
+                        self._active_requests = max(0, self._active_requests - 1)
+                        self.touch_activity()
+                        try:
+                            await d_resp.aclose()
+                        except Exception:
+                            pass
+                        try:
+                            chunk_queue.put_nowait(None)
+                        except asyncio.QueueFull:
+                            try:
+                                chunk_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                            try:
+                                chunk_queue.put_nowait(None)
+                            except BaseException:
+                                pass
+
+                direct_task = asyncio.create_task(_direct_pump())
+                return d_resp.status_code, content_type, _StreamBody(chunk_queue, direct_task, content_type=content_type)
+            except httpx.HTTPError as exc:
+                if d_resp is not None:
+                    try:
+                        await d_resp.aclose()
+                    except Exception:
+                        pass
+                self._direct_wg_cooldown_until = time.monotonic() + DIRECT_WG_COOLDOWN_SECONDS
+                log.info('Direct WG stream %s:%d unavailable (%s); falling back to Jupyter WS pool', direct_ip, target_port, exc)
+
         url, token = await self._connection()
         spec = {
             'method': str(method or 'POST').upper(),
             'path': path,
-            'port': self._upstream_port(),
+            'port': target_port,
             'json': payload,
             'headers': headers or {},
             'timeout': float(timeout),

@@ -40,6 +40,12 @@ NINFER_G4_REPO = 'https://github.com/Neroued/ninfer.git'
 FRPC_VERSION = '0.71.0'
 FRPC_URL = f'https://github.com/fatedier/frp/releases/download/v{FRPC_VERSION}/frp_{FRPC_VERSION}_linux_amd64.tar.gz'
 
+WIREPROXY_VERSION = '1.1.3'
+WIREPROXY_URL = f'https://github.com/windtf/wireproxy/releases/download/v{WIREPROXY_VERSION}/wireproxy_linux_amd64.tar.gz'
+WIREPROXY_DIR = LLM_ROOT / 'wireproxy'
+WIREPROXY_STATE_FILE = WIREPROXY_DIR / 'state.json'
+WIREPROXY_PORTS = (8090, 18080, 8782)
+
 REPO_ID_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 
 
@@ -306,8 +312,48 @@ def _stop_asr():
         _kill_asr_pid(asr_pid)
 
 
+def _kill_wireproxy_pid(pid: int):
+    if not pid or not _alive(pid):
+        return
+    try:
+        cmd = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except OSError:
+        return
+    if b'wireproxy' not in cmd and b'supervisor.py' not in cmd:
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        for _ in range(20):
+            if not _alive(pid):
+                return
+            time.sleep(0.1)
+        if _alive(pid):
+            os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _stop_wireproxy():
+    for state_candidate in (WIREPROXY_STATE_FILE, WIREPROXY_DIR / 'supervisor.pid'):
+        if not state_candidate.is_file():
+            continue
+        try:
+            raw_text = state_candidate.read_text(encoding='utf-8').strip()
+            if raw_text.startswith('{'):
+                wp_state = json.loads(raw_text)
+                for key in ('supervisor_pid', 'wireproxy_pid'):
+                    cand_pid = wp_state.get(key)
+                    if isinstance(cand_pid, int):
+                        _kill_wireproxy_pid(cand_pid)
+            elif raw_text.isdigit():
+                _kill_wireproxy_pid(int(raw_text))
+        except Exception:
+            continue
+
+
 def _stop():
     _stop_asr()
+    _stop_wireproxy()
     if not STATE_FILE.exists():
         return
     try:
@@ -957,6 +1003,222 @@ def ensure_frpc_tunnel(cfg: dict) -> int | None:
     return proc.pid
 
 
+WIREPROXY_SUPERVISOR_SOURCE = '''#!/usr/bin/env python3
+"""Userspace WireGuard outbound tunnel supervisor with 45s DDNS endpoint refresh."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WORK_DIR = Path("/content/DrawingStudioLLM/wireproxy")
+SPEC_FILE = WORK_DIR / "wg_spec.json"
+WG_CONF = WORK_DIR / "wg.conf"
+WP_CONF = WORK_DIR / "wireproxy.conf"
+WP_BIN = WORK_DIR / "wireproxy"
+WP_LOG = WORK_DIR / "wireproxy.log"
+STATE_FILE = WORK_DIR / "state.json"
+
+CHILD: subprocess.Popen | None = None
+STOPPING = False
+
+
+def _write_state(endpoint_ip: str, child_pid: int | None) -> None:
+    try:
+        STATE_FILE.write_text(
+            json.dumps(
+                {
+                    "supervisor_pid": os.getpid(),
+                    "wireproxy_pid": child_pid,
+                    "endpoint_ip": endpoint_ip,
+                    "updated_at": time.time(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(STATE_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def _stop_child() -> None:
+    global CHILD
+    proc = CHILD
+    CHILD = None
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=4)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _handle_sig(signum, frame) -> None:
+    global STOPPING
+    STOPPING = True
+    _stop_child()
+    sys.exit(0)
+
+
+def _resolve_ipv4(host: str, fallback_ip: str) -> str:
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)
+        if infos:
+            return str(infos[0][4][0])
+    except OSError:
+        pass
+    return fallback_ip
+
+
+def _render_configs(spec: dict, endpoint_ip: str, endpoint_port: str) -> None:
+    lines = [
+        "[Interface]",
+        f"PrivateKey = {spec['private_key']}",
+        f"Address = {spec['address']}",
+        "DNS = 1.1.1.1",
+        "MTU = 1380",
+        "",
+        "[Peer]",
+        f"PublicKey = {spec['server_pubkey']}",
+    ]
+    if spec.get("preshared_key"):
+        lines.append(f"PresharedKey = {spec['preshared_key']}")
+    lines.extend(
+        [
+            f"Endpoint = {endpoint_ip}:{endpoint_port}",
+            "AllowedIPs = 10.0.0.0/24",
+            "PersistentKeepalive = 20",
+            "",
+        ]
+    )
+    WG_CONF.write_text("\\n".join(lines), encoding="utf-8")
+    os.chmod(WG_CONF, 0o600)
+
+    wp_lines = [f"WGConfig = {WG_CONF}", ""]
+    for listen_port in spec.get("ports") or [8090, 18080, 8782]:
+        port_int = int(listen_port)
+        wp_lines.extend(
+            [
+                "[TCPServerTunnel]",
+                f"ListenPort = {port_int}",
+                f"Target = 127.0.0.1:{port_int}",
+                "",
+            ]
+        )
+    WP_CONF.write_text("\\n".join(wp_lines), encoding="utf-8")
+    os.chmod(WP_CONF, 0o600)
+
+
+def main() -> None:
+    global CHILD
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    spec = json.loads(SPEC_FILE.read_text(encoding="utf-8"))
+    raw_endpoint = str(spec["endpoint"]).strip()
+    host, port = raw_endpoint.rsplit(":", 1)
+    active_ip = _resolve_ipv4(host, host)
+
+    while not STOPPING:
+        next_ip = _resolve_ipv4(host, active_ip)
+        if CHILD is None or CHILD.poll() is not None or (next_ip and next_ip != active_ip):
+            if next_ip:
+                active_ip = next_ip
+            _stop_child()
+            _render_configs(spec, active_ip, port)
+            log_fp = open(WP_LOG, "ab", buffering=0)
+            CHILD = subprocess.Popen(
+                [str(WP_BIN), "-c", str(WP_CONF)],
+                cwd=str(WORK_DIR),
+                stdout=log_fp,
+                stderr=log_fp,
+            )
+            log_fp.close()
+            _write_state(active_ip, CHILD.pid)
+        time.sleep(45.0)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def ensure_wireproxy_tunnel(cfg: dict | None = None) -> int | None:
+    conf = cfg if isinstance(cfg, dict) else {}
+    priv_key = str(conf.get('wg_private_key') or '').strip()
+    server_pub = str(conf.get('wg_server_pubkey') or '').strip()
+    endpoint = str(conf.get('wg_endpoint') or '').strip()
+    address = str(conf.get('wg_address') or '10.0.0.41/32').strip()
+    preshared = str(conf.get('wg_preshared_key') or '').strip()
+    if not (priv_key and server_pub and endpoint and ':' in endpoint):
+        return None
+    try:
+        WIREPROXY_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(WIREPROXY_DIR, 0o700)
+        wp_bin = WIREPROXY_DIR / 'wireproxy'
+        if not wp_bin.is_file():
+            tmp_dir = LLM_ROOT / 'tmp'
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tgz = tmp_dir / f'wireproxy_{WIREPROXY_VERSION}.tar.gz'
+            print(f'Drawing Studio WG: 下载 wireproxy v{WIREPROXY_VERSION} 用户态直连隧道...', flush=True)
+            _download_file(WIREPROXY_URL, tgz)
+            extract_dir = tmp_dir / f'wireproxy_{WIREPROXY_VERSION}'
+            _extract_safe_tree(tgz, extract_dir)
+            found = next((p for p in extract_dir.rglob('wireproxy') if p.is_file()), None)
+            if not found:
+                raise RuntimeError('wireproxy 压缩包内未找到可执行文件')
+            shutil.copy2(found, wp_bin)
+            wp_bin.chmod(0o755)
+            tgz.unlink(missing_ok=True)
+            shutil.rmtree(extract_dir, ignore_errors=True)
+
+        _stop_wireproxy()
+        spec_path = WIREPROXY_DIR / 'wg_spec.json'
+        spec_path.write_text(
+            json.dumps(
+                {
+                    'address': address,
+                    'endpoint': endpoint,
+                    'server_pubkey': server_pub,
+                    'private_key': priv_key,
+                    'preshared_key': preshared,
+                    'ports': list(WIREPROXY_PORTS),
+                }
+            ),
+            encoding='utf-8',
+        )
+        spec_path.chmod(0o600)
+
+        sup_script = WIREPROXY_DIR / 'supervisor.py'
+        sup_script.write_text(WIREPROXY_SUPERVISOR_SOURCE, encoding='utf-8')
+        sup_script.chmod(0o700)
+
+        sup_log = open(WIREPROXY_DIR / 'supervisor.log', 'ab', buffering=0)
+        proc = subprocess.Popen(
+            [sys.executable, str(sup_script)],
+            cwd=str(WIREPROXY_DIR),
+            stdout=sup_log,
+            stderr=sup_log,
+            start_new_session=True,
+        )
+        sup_log.close()
+        (WIREPROXY_DIR / 'supervisor.pid').write_text(str(proc.pid), encoding='utf-8')
+        print(f'Drawing Studio WG: 已拉起 WireGuard 直连守护 ({address} -> {endpoint}, pid={proc.pid})', flush=True)
+        return proc.pid
+    except Exception as exc:
+        print(f'Drawing Studio WG: 直连隧道启动跳过 ({exc})', flush=True)
+        return None
+
+
 def _server_health(timeout: float = 2.0) -> tuple[int, dict | None]:
     import requests
     try:
@@ -1156,16 +1418,18 @@ def _load_worker() -> None:
 
 class AsrHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 75
 
     def log_message(self, fmt: str, *args) -> None:
         return
 
     def _send_json(self, code: int, body: dict) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        want_close = code >= 400 or self.headers.get("Connection", "").strip().lower() == "close"
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
+        self.send_header("Connection", "close" if want_close else "keep-alive")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -1390,6 +1654,7 @@ def bootstrap_llm(config: dict | None = None):
         argv = build_ninfer_argv(binary, model_path, cfg, aux_path=aux_path, config_toml=config_toml)
         alias = str(cfg.get('model_alias') or 'qwen4-35b-a3b-uncensored').strip() or 'qwen4-35b-a3b-uncensored'
         frpc_pid = ensure_frpc_tunnel(cfg)
+        ensure_wireproxy_tunnel(cfg)
         started_llm = _start(argv, alias=alias, model_path=model_path, engine='ninfer', frpc_pid=frpc_pid, wait_timeout=480.0)
         ensure_asr_server(cfg)
         return started_llm
@@ -1412,6 +1677,7 @@ def bootstrap_llm(config: dict | None = None):
     argv = build_server_argv(binary, model_path, cfg, mmproj_path=mmproj_path)
     alias = str(cfg.get('model_alias') or 'qwen3.8-27b-uncensored').strip() or 'qwen3.8-27b-uncensored'
     frpc_pid = ensure_frpc_tunnel(cfg)
+    ensure_wireproxy_tunnel(cfg)
     started_llm = _start(argv, alias=alias, model_path=model_path, engine='llama_cpp', frpc_pid=frpc_pid, wait_timeout=360.0)
     ensure_asr_server(cfg)
     return started_llm
