@@ -13,6 +13,7 @@ import math
 import mimetypes
 import os
 import secrets
+import shutil
 import stat
 import sys
 import time
@@ -2358,8 +2359,33 @@ ASR_FALLBACK_WINDOW_BYTES = 16000 * 2 * 16  # ~16s at 16 kHz mono pcm_s16le
 LOCAL_ASR_CONNECT_TIMEOUT = 1.2
 COLAB_ASR_FINAL_TIMEOUT_WITH_FALLBACK = 6.5
 COLAB_ASR_PARTIAL_TIMEOUT_WITH_FALLBACK = 3.5
+COLAB_ASR_OPUS_COMPRESS_MIN_BYTES = 32000  # >=1.0s @ 16kHz PCM16 -> 10x smaller over WAN UDP
 _local_asr_client = None
 _local_asr_client_key = None
+
+
+async def _encode_pcm16_to_ogg_opus(pcm_bytes: bytes, sample_rate: int) -> bytes | None:
+    ffmpeg_bin = shutil.which('ffmpeg')
+    if not ffmpeg_bin:
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin,
+            '-hide_banner', '-loglevel', 'error', '-threads', '2',
+            '-f', 's16le', '-ar', str(sample_rate), '-ac', '1', '-i', 'pipe:0',
+            '-c:a', 'libopus', '-b:a', '24k', '-vbr', 'on',
+            '-application', 'voip', '-compression_level', '0',
+            '-f', 'ogg', 'pipe:1',
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(pcm_bytes), timeout=3.0)
+        if proc.returncode == 0 and out:
+            return out
+    except Exception:
+        return None
+    return None
 _ISO_TO_QWEN_ASR_LANG = {
     'yue': 'Cantonese',
     'ja': 'Japanese',
@@ -2666,11 +2692,18 @@ async def soniox_asr_websocket(websocket: WebSocket):
         nonlocal colab_failed_in_session
         if len(pcm_payload) < mono_frame_bytes * 2:
             return ''
-        req_body = {
-            'pcm_b64': base64.b64encode(pcm_payload).decode('ascii'),
-            'sample_rate': sample_rate,
-            'language': asr_language,
-        }
+        pcm_req_body = None
+
+        def _get_pcm_req_body() -> dict:
+            nonlocal pcm_req_body
+            if pcm_req_body is None:
+                pcm_req_body = {
+                    'pcm_b64': base64.b64encode(pcm_payload).decode('ascii'),
+                    'sample_rate': sample_rate,
+                    'language': asr_language,
+                }
+            return pcm_req_body
+
         local_available = bool(_resolve_local_asr_endpoint()[1])
         if not colab_failed_in_session and await rt.ensure_ready():
             colab_budget = (
@@ -2678,12 +2711,23 @@ async def soniox_asr_websocket(websocket: WebSocket):
                 if local_available
                 else timeout_s
             )
+            colab_body = None
+            if len(pcm_payload) >= COLAB_ASR_OPUS_COMPRESS_MIN_BYTES and 'proxy_http' not in rt.__dict__:
+                opus_blob = await _encode_pcm16_to_ogg_opus(pcm_payload, sample_rate)
+                if opus_blob:
+                    colab_body = {
+                        'opus_b64': base64.b64encode(opus_blob).decode('ascii'),
+                        'sample_rate': sample_rate,
+                        'language': asr_language,
+                    }
+            if colab_body is None:
+                colab_body = _get_pcm_req_body()
             try:
                 status_code, _, raw_resp = await asyncio.wait_for(
                     rt.proxy_http(
                         'POST',
                         '/transcribe',
-                        payload=req_body,
+                        payload=colab_body,
                         timeout=colab_budget,
                         port=ASR_SIDECAR_PORT,
                     ),
@@ -2702,7 +2746,7 @@ async def soniox_asr_websocket(websocket: WebSocket):
                 colab_failed_in_session = True
                 log.warning('Colab ASR failed (%s); failing over to local 270kp Qwen3-ASR', exc)
 
-        local_res = await _request_local_asr('POST', '/transcribe', payload=req_body, timeout_s=timeout_s)
+        local_res = await _request_local_asr('POST', '/transcribe', payload=_get_pcm_req_body(), timeout_s=timeout_s)
         if local_res is None:
             raise AdapterError('Colab ASR unavailable and local fallback not configured')
         local_code, local_obj = local_res

@@ -1480,6 +1480,7 @@ class AsrHandler(BaseHTTPRequestHandler):
             return
 
         pcm_b64 = payload.get("pcm_b64") or ""
+        opus_b64 = payload.get("opus_b64") or ""
         try:
             sample_rate = int(payload.get("sample_rate") or 16000)
         except (TypeError, ValueError):
@@ -1491,9 +1492,24 @@ class AsrHandler(BaseHTTPRequestHandler):
         context_hint = context_hint.strip() or None if isinstance(context_hint, str) else None
 
         try:
-            pcm_bytes = base64.b64decode(pcm_b64) if pcm_b64 else b""
+            if opus_b64:
+                opus_bytes = base64.b64decode(opus_b64)
+                dec = subprocess.run(
+                    [
+                        "ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-f", "ogg", "-i", "pipe:0",
+                        "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "pipe:1",
+                    ],
+                    input=opus_bytes,
+                    capture_output=True,
+                    timeout=15,
+                    check=True,
+                )
+                pcm_bytes = dec.stdout
+            else:
+                pcm_bytes = base64.b64decode(pcm_b64) if pcm_b64 else b""
         except Exception as exc:
-            self._send_json(400, {"ok": False, "error": f"invalid_base64: {exc}"})
+            self._send_json(400, {"ok": False, "error": f"invalid_audio_payload: {exc}"})
             return
 
         if len(pcm_bytes) % 2 == 1:
