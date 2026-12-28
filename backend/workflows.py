@@ -269,6 +269,7 @@ MODEL_LOADERS = {
     "LoraLoader": {"lora_name": "loras"},
     "LoraLoaderModelOnly": {"lora_name": "loras"},
     "VAELoader": {"vae_name": "vae"},
+    "MiniMaxH3CrispVAELoader": {"vae_name": "vae"},
     "UpscaleModelLoader": {"model_name": "upscale_models"},
     "SeedVR2LoadDiTModel": {"model": "seedvr2"},
     "SeedVR2LoadVAEModel": {"model": "seedvr2"},
@@ -1451,6 +1452,16 @@ class WorkflowStore:
                 value = node["inputs"].get(field)
                 if isinstance(value, str):
                     node["inputs"][field] = resolve(value, kind)
+        # Stock VAELoader silently drops CrispVAE anchor/tap/detail heads (strict=False),
+        # while MiniMaxH3CrispVAELoader expects CrispVAE weights. Auto-match loader class to file.
+        for node in prompt.values():
+            cls = node.get("class_type")
+            if cls in ("VAELoader", "MiniMaxH3CrispVAELoader"):
+                vae_file = str((node.get("inputs") or {}).get("vae_name") or "").lower()
+                if "crispvae" in vae_file:
+                    node["class_type"] = "MiniMaxH3CrispVAELoader"
+                elif cls == "MiniMaxH3CrispVAELoader" and vae_file:
+                    node["class_type"] = "VAELoader"
         if h3_nodes:
             # Finalize after custom field mappings, preserving audio/video references.
             interp = parse_frame_interp(p.get("frame_interp"))

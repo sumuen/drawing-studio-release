@@ -113,11 +113,74 @@ class Tasks:
                 return tid
         return None
 
-    @staticmethod
-    def _is_heavy_task(row):
-        if (row or {}).get("media_kind") == "video":
+    _QUANTIZED_UNET_MARKERS = ("int8", "fp8", "nvfp4", "int4", "gguf", "q4_", "q6_", "q8_")
+    _FULL_PRECISION_UNET_MARKERS = ("bf16", "fp16", "fp32")
+    _DUAL_VIDEO_MIN_VRAM_GB = 72.0
+    _QUANTIZED_UNET_MAX_BYTES = 32 * 1024 * 1024 * 1024
+
+    def _runtime_vram_gb(self):
+        handle = getattr(self.runtime, "handle", None)
+        if not isinstance(handle, dict):
+            return 0.0
+        mem_total = _finite_num(handle.get("memory_total"))
+        if mem_total is not None and mem_total > 0:
+            return mem_total / float(1024 ** 3)
+        gpu_desc = f"{handle.get('actual_gpu') or ''} {handle.get('gpu') or ''}".lower()
+        if any(tok in gpu_desc for tok in ("96gb", "96g", "rtx pro 6000", " g4", "g4 ")):
+            return 96.0
+        if gpu_desc.strip() == "g4":
+            return 96.0
+        if any(tok in gpu_desc for tok in ("80gb", "80g", "h100", "a100-sxm4-80", "a100-pcie-80")):
+            return 80.0
+        if any(tok in gpu_desc for tok in ("40gb", "40g", "a100")):
+            return 40.0
+        if any(tok in gpu_desc for tok in ("24gb", "24g", "l4", "a10")):
+            return 24.0
+        if any(tok in gpu_desc for tok in ("16gb", "16g", "t4")):
+            return 16.0
+        return 0.0
+
+    @classmethod
+    def _is_quantized_video_task(cls, row):
+        if not isinstance(row, dict) or row.get("media_kind") != "video":
+            return False
+        if Tasks._needs_gpu_free(row):
+            return False
+        prompt = row.get("prompt") or {}
+        if any(isinstance(n, dict) and n.get("class_type") == "SeedVR2VideoUpscaler" for n in prompt.values()):
+            return False
+        unet_names = [
+            str((n.get("inputs") or {}).get("unet_name") or "").lower()
+            for n in prompt.values()
+            if isinstance(n, dict) and n.get("class_type") == "UNETLoader"
+        ]
+        if not unet_names:
+            return False
+        for uname in unet_names:
+            if not any(m in uname for m in cls._QUANTIZED_UNET_MARKERS):
+                return False
+            if any(m in uname for m in cls._FULL_PRECISION_UNET_MARKERS):
+                return False
+        for req_model in row.get("required_models") or []:
+            if not isinstance(req_model, dict):
+                continue
+            if req_model.get("kind") in ("diffusion_models", "unet"):
+                size = _finite_num(req_model.get("size"))
+                if size is not None and size > cls._QUANTIZED_UNET_MAX_BYTES:
+                    return False
+        return True
+
+    def _is_heavy_task(self, row):
+        if self._needs_gpu_free(row or {}):
             return True
-        return Tasks._needs_gpu_free(row or {})
+        if (row or {}).get("media_kind") == "video":
+            # High-VRAM GPUs (>=72 GB, e.g. A100 80G / H100 / G4 96G) can safely run two
+            # quantized video workers concurrently across :8188 and :8189; full-precision BF16
+            # video and SeedVR2 remain exclusive on :8188.
+            if self._runtime_vram_gb() >= self._DUAL_VIDEO_MIN_VRAM_GB and self._is_quantized_video_task(row):
+                return False
+            return True
+        return False
 
     @staticmethod
     def _task_signature(row):

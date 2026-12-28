@@ -7,26 +7,30 @@ import collections
 import inspect
 import json as jsonlib
 import logging
+import re
 import time
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
 from .comfy_mux import ALLOWED_PORTS, ComfyMuxBridge
+from .comfy_static_cache import FrontendBundleCache
 from .runtime import AdapterError
 from .drive import file_id, KINDS
 
 log = logging.getLogger(__name__)
 PREFIX = 'DRAWING_RESULT:'
 COMFY = '/content/DrawingStudio/ComfyUI'
-STATIC_CACHE_MAX_BYTES = 64 * 1024 * 1024
+STATIC_CACHE_MAX_BYTES = 96 * 1024 * 1024
 STATIC_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024
-STATIC_CACHE_REVALIDATE_TTL = 60.0
+STATIC_CACHE_REVALIDATE_TTL = 300.0
 _STATIC_EXTENSIONS = frozenset({
     '.js', '.mjs', '.css', '.woff', '.woff2', '.ttf', '.eot', '.svg', '.ico', '.wasm', '.map',
+    '.webp', '.png', '.jpg', '.jpeg', '.gif', '.avif',
 })
+_SUBGRAPH_HASH_RE = re.compile(r'^api/global_subgraphs/[0-9a-f]{64}$')
 _DYNAMIC_API_PREFIXES = (
     'api/', 'object_info', 'prompt', 'history', 'queue', 'system_stats',
     'view', 'viewvideo', 'upload', 'embeddings', 'userdata', 'users',
@@ -51,7 +55,14 @@ class _StaticAssetCache:
     @staticmethod
     def classify(path: str, response_headers: dict | None = None) -> tuple[bool, bool]:
         norm = path.lstrip('/')
-        if not norm or any(norm == p or norm.startswith(p) for p in _DYNAMIC_API_PREFIXES):
+        if not norm:
+            return False, False
+        # Subgraph definitions are content-addressed by SHA-256; index & templates are read-only metadata.
+        if _SUBGRAPH_HASH_RE.fullmatch(norm):
+            return True, True
+        if norm in {'api/global_subgraphs', 'api/workflow_templates'} or norm.startswith('api/workflow_templates/'):
+            return True, False
+        if any(norm == p or norm.startswith(p) for p in _DYNAMIC_API_PREFIXES):
             return False, False
         cc = next((v.lower() for k, v in (response_headers or {}).items() if k.lower() == 'cache-control'), '')
         # ComfyUI's blanket JS middleware adds `Cache-Control: no-store` even to content-hashed Vite
@@ -569,7 +580,7 @@ SYNC_CODE = 'exec(' + repr(SYNC_CONTROL.replace('WORKER_SOURCE', repr(SYNC_WORKE
 
 
 class Comfy:
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, data_dir=None):
         self.runtime = runtime
         self.sync_locks = {}
         self.execution_streams = {}
@@ -578,15 +589,54 @@ class Comfy:
         self.sync_poll_max_timeouts = 6
         self.sync_start_max_timeouts = 3
         self.asset_cache = _StaticAssetCache()
-        self.mux = ComfyMuxBridge(runtime, on_endpoint_change=self.asset_cache.clear)
+        self.bundle_cache = FrontendBundleCache(Path(data_dir) / 'comfy_static_cache') if data_dir is not None else None
+        self._bundle_sync_task = None
+        self._bundle_synced_endpoint = None
+        self.mux = ComfyMuxBridge(runtime, on_endpoint_change=self._on_endpoint_change)
+
+    def _on_endpoint_change(self):
+        self.asset_cache.clear()
+        self._bundle_synced_endpoint = None
 
     def schedule_prewarm(self):
         self.mux.schedule_prewarm()
+        self.schedule_frontend_sync()
+
+    def schedule_frontend_sync(self):
+        if self.bundle_cache is None:
+            return
+        endpoint = (self.runtime.handle or {}).get('endpoint')
+        if endpoint and endpoint == self._bundle_synced_endpoint and self.bundle_cache.active_version:
+            return
+        if self._bundle_sync_task is not None and not self._bundle_sync_task.done():
+            return
+        async def _sync():
+            try:
+                await self.sync_frontend_bundle()
+            except Exception as exc:
+                log.debug('Comfy frontend bundle sync skipped: %s', exc)
+        self._bundle_sync_task = asyncio.create_task(_sync())
+
+    async def sync_frontend_bundle(self):
+        if self.bundle_cache is None:
+            return {'status': 'disabled'}
+        await self.mux.ensure_ready()
+        known_version = self.bundle_cache.active_version
+        bundle = await self.mux.fetch_frontend_bundle(known_version=known_version, timeout=90)
+        version_tag = bundle.get('version') or ''
+        if bundle.get('status') == 'ok' and version_tag and bundle.get('archive'):
+            file_count = await asyncio.to_thread(self.bundle_cache.install_archive, version_tag, bundle['archive'])
+            log.info('Synced ComfyUI frontend static bundle %s (%d files)', version_tag, file_count)
+        self._bundle_synced_endpoint = (self.runtime.handle or {}).get('endpoint')
+        return {'status': bundle.get('status'), 'version': version_tag}
 
     def clear_asset_cache(self):
         self.asset_cache.clear()
 
     async def close(self, *, delete_remote: bool = False):
+        if self._bundle_sync_task is not None and not self._bundle_sync_task.done():
+            self._bundle_sync_task.cancel()
+        self._bundle_sync_task = None
         for cid in list(self.execution_streams):
             await self.close_execution(cid)
         self.asset_cache.clear()
@@ -663,9 +713,16 @@ class Comfy:
         cache_eligible = method == 'GET' and 'range' not in {k.lower() for k in safe_headers}
         cache_key = norm_path + ('?' + urlencode(query) if query else '')
         if cache_eligible:
+            inm = next((v for k, v in safe_headers.items() if k.lower() == 'if-none-match'), None)
+            if not query and self.bundle_cache is not None:
+                disk_hit = self.bundle_cache.lookup(norm_path)
+                if disk_hit is not None:
+                    etag = disk_hit['headers'].get('ETag')
+                    if inm and etag and inm == etag:
+                        return Response(b'', status_code=304, headers=dict(disk_hit['headers']))
+                    return Response(disk_hit['body'], status_code=200, headers=dict(disk_hit['headers']))
             cached = self.asset_cache.get(endpoint, 8188, cache_key)
             if cached is not None:
-                inm = next((v for k, v in safe_headers.items() if k.lower() == 'if-none-match'), None)
                 etag = next((v for k, v in cached['headers'].items() if k.lower() == 'etag'), None)
                 if inm and etag and inm == etag:
                     return Response(b'', status_code=304, headers=dict(cached['headers']))

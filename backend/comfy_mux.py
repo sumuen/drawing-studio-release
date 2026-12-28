@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from websockets.asyncio.client import connect as ws_connect
 
+from .comfy_static_cache import FRONTEND_BUNDLE_KERNEL_CODE
 from .runtime import AdapterError
 
 log = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ def _ws_is_open(ws) -> bool:
 # Installed once into a dedicated Colab Jupyter kernel; multiplexes 16-worker concurrent HTTP,
 # streaming binary bodies, and real-time push WebSockets over one persistent comm channel.
 COMFY_MUX_KERNEL_CODE = '''
-import concurrent.futures as _cf, gzip as _gzip, json as _json, tempfile as _tempfile, threading as _threading
+import concurrent.futures as _cf, gzip as _gzip, importlib as _importlib, importlib.metadata as _impmeta, json as _json, os as _os, tarfile as _tarfile, tempfile as _tempfile, threading as _threading
 import requests as _requests, websocket as _websocket
 from requests.adapters import HTTPAdapter as _HTTPAdapter
 
@@ -202,6 +203,7 @@ def _on_comfy_mux_open(comm, open_msg):
                     if session.get(f'http://127.0.0.1:{p}/system_stats', timeout=2).status_code == 200: alive.append(p)
                 except Exception: pass
         _send({'op': 'ports_resp', 'id': rid, 'ports': alive})
+__FRONTEND_BUNDLE_HELPER__
 
     def _on_msg(msg):
         if closed.is_set(): return
@@ -242,6 +244,7 @@ def _on_comfy_mux_open(comm, open_msg):
                 if entry is None: ws_cancelled.add(wid)
             if entry is not None: entry['closed'] = True; _mux_close_quietly(entry['socket'])
         elif op == 'active_ports': pool.submit(_check_ports, payload['id'], payload.get('ports') or [8188])
+        elif op == 'frontend_bundle': pool.submit(_pack_frontend_bundle, payload['id'], payload.get('known_version'))
 
     def _cleanup(_msg=None):
         if closed.is_set(): return
@@ -258,7 +261,10 @@ def _on_comfy_mux_open(comm, open_msg):
     _send({'op': 'mux_ready', 'version': 1})
 
 get_ipython().kernel.comm_manager.register_target('drawing.comfy.mux', _on_comfy_mux_open)
-'''
+'''.replace(
+    '__FRONTEND_BUNDLE_HELPER__',
+    '\n'.join('    ' + ln if ln else '' for ln in FRONTEND_BUNDLE_KERNEL_CODE.strip().splitlines()),
+)
 
 
 class MuxWebSocket:
@@ -294,6 +300,7 @@ class ComfyMuxBridge:
         self._ws = self._reader_task = self._prewarm_task = None
         self._pending_http: dict[str, dict] = {}
         self._pending_ports: dict[str, asyncio.Future] = {}
+        self._pending_bundle: dict[str, dict] = {}
         self._pending_ws_open: dict[str, asyncio.Future] = {}
         self._ws_queues: dict[str, asyncio.Queue] = {}
 
@@ -332,8 +339,8 @@ class ComfyMuxBridge:
             try: await ws.close()
             except Exception: pass
         err = MuxDisconnectedError(reason)
-        futs = [p['future'] for p in self._pending_http.values()] + list(self._pending_ports.values()) + list(self._pending_ws_open.values())
-        self._pending_http.clear(); self._pending_ports.clear(); self._pending_ws_open.clear()
+        futs = [p['future'] for p in self._pending_http.values()] + [p['future'] for p in self._pending_bundle.values()] + list(self._pending_ports.values()) + list(self._pending_ws_open.values())
+        self._pending_http.clear(); self._pending_bundle.clear(); self._pending_ports.clear(); self._pending_ws_open.clear()
         for fut in futs:
             if not fut.done(): fut.set_exception(err)
         for q in list(self._ws_queues.values()): q.put_nowait(None)
@@ -434,6 +441,19 @@ class ComfyMuxBridge:
                 elif op == 'ports_resp':
                     fut = self._pending_ports.pop(payload['id'], None)
                     if fut and not fut.done(): fut.set_result([int(p) for p in (payload.get('ports') or [])])
+                elif op in ('bundle_resp', 'bundle_resp_chunk'):
+                    pending = self._pending_bundle.get(payload['id'])
+                    if pending is None: continue
+                    if op == 'bundle_resp': pending.update(status=payload.get('status') or 'ok', version=str(payload.get('version') or ''))
+                    if bufs: pending['chunks'].append(bufs[0])
+                    if payload.get('eof'):
+                        done = self._pending_bundle.pop(payload['id'])
+                        if not done['future'].done():
+                            done['future'].set_result({'status': done['status'], 'version': done['version'], 'archive': b''.join(done['chunks'])})
+                elif op == 'bundle_err':
+                    pending = self._pending_bundle.pop(payload['id'], None)
+                    if pending and not pending['future'].done():
+                        pending['future'].set_exception(AdapterError('ComfyUI前端静态包拉取失败：' + str(payload.get('error') or 'Error')))
                 elif op == 'ws_opened':
                     fut = self._pending_ws_open.pop(payload['id'], None)
                     if fut and not fut.done(): fut.set_result(True)
@@ -495,6 +515,21 @@ class ComfyMuxBridge:
                 if isinstance(exc, TimeoutError): raise AdapterError('ComfyUI代理请求超时') from None
                 raise
         raise AdapterError('ComfyUI代理请求失败')
+
+    async def fetch_frontend_bundle(self, known_version: str | None = None, *, timeout: float = 90) -> dict:
+        for attempt in range(2):
+            await self.ensure_ready()
+            rid, fut = uuid.uuid4().hex, asyncio.get_running_loop().create_future()
+            self._pending_bundle[rid] = {'future': fut, 'chunks': [], 'status': 'ok', 'version': ''}
+            try:
+                await self._send_comm({'op': 'frontend_bundle', 'id': rid, 'known_version': known_version})
+                async with asyncio.timeout(timeout): return await fut
+            except BaseException as exc:
+                self._pending_bundle.pop(rid, None)
+                if isinstance(exc, MuxDisconnectedError) and attempt == 0: continue
+                if isinstance(exc, TimeoutError): raise AdapterError('ComfyUI前端静态包拉取超时') from None
+                raise
+        raise AdapterError('ComfyUI前端静态包拉取失败')
 
     async def active_ports(self, ports=(8188, 8189), timeout: float = 15) -> list[int]:
         for attempt in range(2):

@@ -19,7 +19,7 @@ class H3WorkflowCatalog(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         store = WorkflowStore(Path(tmp.name))
         files = sorted(WORKFLOWS_DIR.glob("h3-*.json"))
-        self.assertEqual(len(files), 16, "Expected 8 Ref2VA + 4 Route A + 4 Route B H3 workflows")
+        self.assertEqual(len(files), 18, "Expected 8 Ref2VA + 6 Route A + 4 Route B H3 workflows")
         for path in files:
             record = json.loads(path.read_text("utf-8"))
             name = record["name"]

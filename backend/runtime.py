@@ -1297,6 +1297,29 @@ class Runtime:
                 self._kernel_verified_at = 0.0
                 raise AdapterError(f'Jupyter通道失败（{type(exc).__name__}），执行结果可能未知') from None
 
+    async def ensure_extra_workers(self, workers=2):
+        """Hot-start extra ComfyUI worker ports on an already-ready GPU without restarting :8188."""
+        if self.handle.get('state') != 'ready' or not self.handle.get('endpoint'):
+            return list(self.handle.get('worker_ports') or [8188])
+        count = max(1, min(2, int(workers)))
+        if count <= 1:
+            return list(self.handle.get('worker_ports') or [8188])
+        async with self.lifecycle_lock:
+            if self.handle.get('state') != 'ready' or not self.handle.get('endpoint'):
+                return list(self.handle.get('worker_ports') or [8188])
+            code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')
+            snippet = code + f"\nimport json as _ds_json\nprint('DRAWING_PORTS:' + _ds_json.dumps(ensure_extra_workers(count={count})))"
+            result = await self.execute(snippet, timeout=180)
+            if result.get('executionError'):
+                raise AdapterError('启动额外 ComfyUI 并发进程失败')
+            line = next((x[len('DRAWING_PORTS:'):] for x in result.get('stdout', '').splitlines() if x.startswith('DRAWING_PORTS:')), None)
+            ports = json.loads(line) if line else list(self.handle.get('worker_ports') or [8188])
+            ports = [int(p) for p in ports] or [8188]
+            self._save(worker_ports=ports)
+            if len(ports) > 1:
+                await self._event(message=f'已热启双并发 ComfyUI 端口：{ports}')
+            return ports
+
     async def restart_comfy(self):
         async with self.lifecycle_lock:
             await self._event('bootstrapping', '重启ComfyUI进程，保留GPU及模型')

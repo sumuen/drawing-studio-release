@@ -221,7 +221,7 @@ async def lifespan(app):
         drive=lambda: drive,
         models_provider=lambda: db.list('models'),
     )
-    comfy = Comfy(runtime)
+    comfy = Comfy(runtime, data_dir=DATA)
     workflows = WorkflowStore(DATA)
     sync_res = workflows.sync_bundled(ROOT / 'workflows')
     if sync_res['added']:
@@ -457,9 +457,26 @@ async def update_settings(request: Request):
     if patch:
         patch['id'] = 'main'
         db.save('settings', patch)
-    if 'comfy_workers' in patch and tasks is not None:
-        async with tasks._cond:
-            tasks._cond.notify_all()
+    if 'comfy_workers' in patch:
+        if tasks is not None:
+            async with tasks._cond:
+                tasks._cond.notify_all()
+        if (
+            patch['comfy_workers'] >= 2
+            and runtime is not None
+            and hasattr(runtime, 'ensure_extra_workers')
+            and (getattr(runtime, 'handle', None) or {}).get('state') == 'ready'
+        ):
+            async def _hot_launch_extra_workers(target_workers):
+                try:
+                    await runtime.ensure_extra_workers(target_workers)
+                    if tasks is not None:
+                        await tasks._refresh_active_ports(force=True)
+                        async with tasks._cond:
+                            tasks._cond.notify_all()
+                except Exception as exc:
+                    log.warning('Hot-launching extra ComfyUI workers failed: %s', exc)
+            spawn(_hot_launch_extra_workers(patch['comfy_workers']))
     if drive and any(k.startswith('drive_') for k in patch):
         if hasattr(drive, 'reset_folder_cache'):
             drive.reset_folder_cache()
