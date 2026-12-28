@@ -1801,13 +1801,14 @@ async def gallery_batch(request: Request):
 
 @app.post('/api/gallery/concat')
 async def concat_gallery_videos(request: Request):
+    from .video_export import DEFAULT_VIDEO_CRF
     from .workflows import parse_video_crf
     body = await request.json()
     ids = body.get('ids') or []
     if not isinstance(ids, list) or len(ids) < 2:
         raise HTTPException(400, '请按顺序选择至少 2 段视频进行拼接')
     trim = int(body.get('trim_overlap_frames') or 0)
-    crf = parse_video_crf(body.get('video_crf'), default=15)
+    crf = parse_video_crf(body.get('video_crf'), default=DEFAULT_VIDEO_CRF)
     rows, paths = [], []
     for video_id in ids:
         row = await image_info(video_id)

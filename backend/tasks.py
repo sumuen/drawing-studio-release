@@ -983,8 +983,9 @@ class Tasks:
                 sync_sec = 0.0
 
             def _adapt_and_validate(raw_prompt, schema_info, params):
+                from .video_export import DEFAULT_VIDEO_CRF
                 adapted = adapt_seedvr2(raw_prompt, schema_info)
-                adapted = adapt_save_video(adapted, schema_info, crf=(params or {}).get("video_crf", 15))
+                adapted = adapt_save_video(adapted, schema_info, crf=(params or {}).get("video_crf", DEFAULT_VIDEO_CRF))
                 errs = []
                 for node_id, node in adapted.items():
                     metadata = schema_info.get(node["class_type"])

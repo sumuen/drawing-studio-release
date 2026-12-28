@@ -62,7 +62,7 @@ class VideoOutputs(unittest.IsolatedAsyncioTestCase):
                     download = await client.get(row['url'])
                     self.assertEqual(download.headers['content-type'], 'video/mp4')
                     self.assertIn('attachment', download.headers['content-disposition'])
-                    self.assertEqual(download.content, source.read_bytes())
+                    self.assertEqual(download.content, Path(row['local_path']).read_bytes())
                     (Path(tmp) / 'thumbnails' / (row['id'] + '.webp')).unlink()
                     thumbnail = await client.get(row['thumbnail_url'])
                     self.assertEqual(thumbnail.status_code, 200)

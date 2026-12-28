@@ -176,7 +176,7 @@ class SaveVideoAdaptationTests(unittest.TestCase):
         self.assertEqual(legacy, base)
 
     def test_parse_video_crf(self):
-        self.assertEqual(parse_video_crf(None), 15)
+        self.assertEqual(parse_video_crf(None), 19)
         self.assertEqual(parse_video_crf("14"), 14)
         with self.assertRaises(WorkflowError):
             parse_video_crf(True)

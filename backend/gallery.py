@@ -13,6 +13,12 @@ from pathlib import Path
 from PIL import Image
 
 from .database import gallery_summary, resolve_record_project
+from .video_export import (
+    DEFAULT_VIDEO_CRF,
+    align_mobile_dimensions,
+    build_mobile_encode_args,
+    normalize_mp4_for_mobile,
+)
 
 UNASSIGNED_PROJECT = '__none__'
 MEDIA_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm'}
@@ -204,27 +210,12 @@ class Gallery:
 
     @staticmethod
     def conform_output_fps(source, params):
-        """60fps 补帧在图里是 3×/72fps，这里抽到正好 60fps，音频时长不变。"""
+        """Normalize archived MP4 exports for mobile instant-play (BT.709, High@L4.1, 2s GOP, 48kHz AAC) and optional 60fps."""
         from .workflows import parse_frame_interp, parse_video_crf
-        if parse_frame_interp((params or {}).get("frame_interp")) != 60:
-            return
-        crf = parse_video_crf((params or {}).get("video_crf"), default=15)
-        source = Path(source)
-        tmp = source.with_name(source.stem + ".fps60" + source.suffix)
-        try:
-            subprocess.run(
-                ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(source),
-                 "-filter:v", "fps=60", "-c:v", "libx264", "-crf", str(crf), "-preset", "medium",
-                 "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(tmp)],
-                capture_output=True, timeout=300, check=True,
-            )
-            tmp.replace(source)
-        except FileNotFoundError as exc:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError("视频补帧转 60fps 需要 ffmpeg") from exc
-        except subprocess.SubprocessError as exc:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError("视频未能转到 60fps") from exc
+        interp = parse_frame_interp((params or {}).get("frame_interp"))
+        target_fps = 60 if interp == 60 else None
+        crf = parse_video_crf((params or {}).get("video_crf"), default=DEFAULT_VIDEO_CRF)
+        normalize_mp4_for_mobile(Path(source), crf=crf, target_fps=target_fps)
 
     @staticmethod
     def extract_frame(source, destination, position='last'):
@@ -293,10 +284,10 @@ class Gallery:
         return int(video['width']), int(video['height']), fps, has_audio
 
     @classmethod
-    def concat_videos(cls, sources, destination, trim_overlap_frames=0, crf=15):
+    def concat_videos(cls, sources, destination, trim_overlap_frames=0, crf=DEFAULT_VIDEO_CRF):
         """Concatenate H3 segments seamlessly; trim_overlap_frames uses H3's 24fps time base across 24/48/60fps clips."""
         from .workflows import parse_video_crf
-        crf = parse_video_crf(crf, default=15)
+        crf = parse_video_crf(crf, default=DEFAULT_VIDEO_CRF)
         paths = [Path(s) for s in sources]
         if len(paths) < 2:
             raise ValueError('至少需要选择 2 段视频才能拼接')
@@ -308,7 +299,8 @@ class Gallery:
         destination.parent.mkdir(parents=True, exist_ok=True)
         try:
             metas = [cls._probe_video(p) for p in paths]
-            w, h, fps, _ = metas[0]
+            raw_w, raw_h, fps, _ = metas[0]
+            w, h = align_mobile_dimensions(raw_w, raw_h)
             all_audio = all(m[3] for m in metas)
             cmd = ['ffmpeg', '-v', 'error', '-nostdin', '-y']
             for p in paths:
@@ -339,14 +331,14 @@ class Gallery:
                     filters.append(f'[{idx}:a]' + ','.join(achain) + f'[a{idx}]')
                     concat_inputs.append(f'[a{idx}]')
             if all_audio:
-                filters.append(''.join(concat_inputs) + f'concat=n={len(paths)}:v=1:a=1[vout][aout]')
-                maps = ['-map', '[vout]', '-map', '[aout]', '-c:a', 'aac', '-b:a', '192k']
+                filters.append(''.join(concat_inputs) + f'concat=n={len(paths)}:v=1:a=1[vraw][aout]')
+                maps = ['-map', '[vout]', '-map', '[aout]']
             else:
-                filters.append(''.join(concat_inputs) + f'concat=n={len(paths)}:v=1:a=0[vout]')
+                filters.append(''.join(concat_inputs) + f'concat=n={len(paths)}:v=1:a=0[vraw]')
                 maps = ['-map', '[vout]']
-            cmd += ['-filter_complex', ';'.join(filters)] + maps + [
-                '-c:v', 'libx264', '-crf', str(crf), '-preset', 'medium', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(destination),
-            ]
+            filters.append('[vraw]setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vout]')
+            encode_args = build_mobile_encode_args(crf=crf, fps=fps, width=w, height=h, has_audio=all_audio)
+            cmd += ['-filter_complex', ';'.join(filters)] + maps + encode_args + [str(destination)]
             subprocess.run(cmd, capture_output=True, timeout=600, check=True)
             return destination
         except FileNotFoundError as exc:

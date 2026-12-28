@@ -28,6 +28,8 @@ import secrets
 import tempfile
 from datetime import datetime, timezone
 
+from .video_export import DEFAULT_VIDEO_CRF
+
 
 class WorkflowError(ValueError):
     def __init__(self, message, *, details=None):
@@ -85,7 +87,7 @@ def adapt_seedvr2(prompt, object_info):
     return prompt
 
 
-def parse_video_crf(value, default=15):
+def parse_video_crf(value, default=DEFAULT_VIDEO_CRF):
     """Normalize video export CRF (0-30, lower = higher quality)."""
     if value in (None, ""):
         return default
@@ -124,7 +126,7 @@ def _dynamic_option_inputs(spec, option_key):
     return None
 
 
-def adapt_save_video(prompt, object_info, crf=15):
+def adapt_save_video(prompt, object_info, crf=DEFAULT_VIDEO_CRF):
     """Configure SaveVideo for high-quality H.264 re-encoding when ComfyUI exposes DynamicCombo CRF."""
     prompt = copy.deepcopy(prompt)
     schema = (object_info or {}).get("SaveVideo", {}).get("input")
@@ -137,7 +139,7 @@ def adapt_save_video(prompt, object_info, crf=15):
     crf_spec = _find_input_spec(reencode_inputs, "crf")
     if crf_spec is None:
         return prompt
-    target_crf = float(parse_video_crf(crf, default=15))
+    target_crf = float(parse_video_crf(crf, default=DEFAULT_VIDEO_CRF))
     for node in prompt.values():
         if node.get("class_type") != "SaveVideo":
             continue
@@ -446,7 +448,7 @@ SEEDVR2_PRESETS = {
             "temporal_overlap": 3,
             "prepend_frames": 2,
             "uniform_batch_size": True,
-            "video_crf": 12,
+            "video_crf": 18,
             "free_gpu_before_run": True,
         },
     },
@@ -497,7 +499,7 @@ SEEDVR2_PRESETS = {
             "temporal_overlap": 3,
             "prepend_frames": 0,
             "uniform_batch_size": True,
-            "video_crf": 15,
+            "video_crf": 19,
             "free_gpu_before_run": True,
         },
     },
@@ -548,7 +550,7 @@ SEEDVR2_PRESETS = {
             "temporal_overlap": 3,
             "prepend_frames": 0,
             "uniform_batch_size": True,
-            "video_crf": 15,
+            "video_crf": 19,
             "free_gpu_before_run": True,
         },
     },
@@ -744,7 +746,7 @@ def normalize_seedvr2_params(p, *, is_video: bool):
         if temporal_overlap >= fbs:
             raise WorkflowError(f"批次重叠帧数 {temporal_overlap} 必须小于时序批帧数 {fbs}")
         prepend_frames = _seedvr2_range_int(pick("prepend_frames"), 0, 0, 32, "前置缓冲帧数")
-        video_crf = parse_video_crf(pick("video_crf"), default=15)
+        video_crf = parse_video_crf(pick("video_crf"), default=DEFAULT_VIDEO_CRF)
         free_gpu_before_run = _seedvr2_bool(pick("free_gpu_before_run"), True)
     else:
         fbs = 1
@@ -1124,10 +1126,10 @@ class WorkflowStore:
             interp = parse_frame_interp(p.get("frame_interp"))
             p["frame_interp"] = interp or "off"
             p["output_fps"] = interp or 24
-            p["video_crf"] = parse_video_crf(p.get("video_crf"), default=15)
+            p["video_crf"] = parse_video_crf(p.get("video_crf"), default=DEFAULT_VIDEO_CRF)
         elif any(n.get("class_type") in ("CreateVideo", "VHS_VideoCombine", "SaveVideo")
                  for n in record.get("workflow", {}).values()):
-            p["video_crf"] = parse_video_crf(p.get("video_crf"), default=15)
+            p["video_crf"] = parse_video_crf(p.get("video_crf"), default=DEFAULT_VIDEO_CRF)
         elif p["mode"] != "video_seedvr2":
             for key in ("duration_seconds", "fps", "length", "actual_duration_seconds", "frame_interp", "output_fps", "video_crf"):
                 p.pop(key, None)
@@ -1577,7 +1579,7 @@ class WorkflowStore:
         prompt = self._validate(prompt)
         if object_info is not None:
             prompt = adapt_seedvr2(prompt, object_info)
-            prompt = adapt_save_video(prompt, object_info, crf=p.get("video_crf", 15))
+            prompt = adapt_save_video(prompt, object_info, crf=p.get("video_crf", DEFAULT_VIDEO_CRF))
             missing = sorted({node["class_type"] for node in prompt.values()} - set(object_info))
             if missing:
                 raise WorkflowError("ComfyUI 缺少节点: " + ", ".join(missing) + "；请安装对应扩展并重启 ComfyUI，或导入兼容工作流", details={"missing_nodes": missing, "dependency": record.get("dependency")})
