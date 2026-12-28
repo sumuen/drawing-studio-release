@@ -1,176 +1,114 @@
-"""ComfyUI HTTP, files and native WebSocket via the authenticated Colab kernel."""
+"""ComfyUI HTTP, files and native WebSocket via the dedicated binary comm mux."""
 from __future__ import annotations
 
 import asyncio
 import base64
-import json as jsonlib
+import collections
 import inspect
+import json as jsonlib
 import logging
-import mimetypes
-import os
 import time
 import uuid
 from pathlib import PurePosixPath
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
+import httpx
+
+from .comfy_mux import ALLOWED_PORTS, ComfyMuxBridge
 from .runtime import AdapterError
 from .drive import file_id, KINDS
 
 log = logging.getLogger(__name__)
 PREFIX = 'DRAWING_RESULT:'
 COMFY = '/content/DrawingStudio/ComfyUI'
-ALLOWED_PORTS = (8188, 8189, 8190, 8191)
-# Colab's Tornado/Jupyter WebSocket server caps single frames at ~10 MiB.
-# raw_request + _run double-Base64-encode bodies (~1.78x), so bodies above 2 MiB
-# are staged/fetched in 2 MiB chunks (~3.56 MiB per WS frame) via Colab /tmp.
-CHUNKED_UPLOAD_THRESHOLD = 2 * 1024 * 1024
-CHUNKED_UPLOAD_PART_BYTES = 2 * 1024 * 1024
-CHUNKED_RESPONSE_THRESHOLD = 4 * 1024 * 1024
-CHUNKED_RESPONSE_PART_BYTES = 2 * 1024 * 1024
+STATIC_CACHE_MAX_BYTES = 64 * 1024 * 1024
+STATIC_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024
+STATIC_CACHE_REVALIDATE_TTL = 60.0
+_STATIC_EXTENSIONS = frozenset({
+    '.js', '.mjs', '.css', '.woff', '.woff2', '.ttf', '.eot', '.svg', '.ico', '.wasm', '.map',
+})
+_DYNAMIC_API_PREFIXES = (
+    'api/', 'object_info', 'prompt', 'history', 'queue', 'system_stats',
+    'view', 'viewvideo', 'upload', 'embeddings', 'userdata', 'users',
+    'interrupt', 'free', 'models', 'internal',
+)
 
 
 class SyncPollTimeoutError(AdapterError):
     pass
 
-# Runs in the authenticated kernel. No HTTP port or public tunnel is opened.
-HTTP_STAGE_CHUNK_CODE = '''
-import base64 as _b64, json as _json, re as _re
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_sid = str(_d['id'])
-assert _re.fullmatch(r'[0-9a-f]{32}', _sid)
-_path = f'/tmp/drawing_req_{_sid}.bin'
-_chunk = _b64.b64decode(_d['chunk'])
-with open(_path, 'ab' if _d.get('append') else 'wb') as _f:
-    _f.write(_chunk)
-print('DRAWING_RESULT:' + _json.dumps({'written': len(_chunk)}))
-'''
 
-HTTP_READ_CHUNK_CODE = '''
-import base64 as _b64, json as _json, os as _os, re as _re
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_rid = str(_d['id'])
-assert _re.fullmatch(r'[0-9a-f]{32}', _rid)
-_path = f'/tmp/drawing_resp_{_rid}.bin'
-_offset = int(_d['offset'])
-_size = int(_d['size'])
-with open(_path, 'rb') as _f:
-    _f.seek(_offset)
-    _chunk = _f.read(_size)
-if _d.get('cleanup'):
-    try:
-        _os.unlink(_path)
-    except FileNotFoundError:
-        pass
-print('DRAWING_RESULT:' + _json.dumps({'chunk': _b64.b64encode(_chunk).decode(), 'eof': len(_chunk) < _size}))
-'''
+class _StaticAssetCache:
+    """Bounded local LRU cache for static ComfyUI frontend assets (scoped by runtime endpoint)."""
 
-HTTP_CLEANUP_TEMP_CODE = '''
-import base64 as _b64, json as _json, os as _os, re as _re
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_kind = _d['kind']
-assert _kind in ('req', 'resp')
-_tid = str(_d['id'])
-assert _re.fullmatch(r'[0-9a-f]{32}', _tid)
-try:
-    _os.unlink(f'/tmp/drawing_{_kind}_{_tid}.bin')
-except FileNotFoundError:
-    pass
-print('DRAWING_RESULT:' + _json.dumps({'ok': True}))
-'''
+    def __init__(self, max_bytes: int = STATIC_CACHE_MAX_BYTES, revalidate_ttl: float = STATIC_CACHE_REVALIDATE_TTL):
+        self._max_bytes = max_bytes
+        self._revalidate_ttl = revalidate_ttl
+        self._endpoint: str | None = None
+        self._entries: collections.OrderedDict[tuple[int, str], dict] = collections.OrderedDict()
+        self._total_bytes = 0
 
-HTTP_CODE = '''
-import base64 as _b64, json as _json, os as _os, re as _re, uuid as _uuid, requests as _requests
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_p = int(_d.get('port') or 8188)
-assert 8188 <= _p <= 8191
-_u = f'http://127.0.0.1:{_p}/' + _d['path'].lstrip('/')
-_h = _d.get('headers') or {}
-_req_file = _d.get('data_file')
-_req_path = None
-if _req_file is not None:
-    _req_file = str(_req_file)
-    assert _re.fullmatch(r'[0-9a-f]{32}', _req_file)
-    _req_path = f'/tmp/drawing_req_{_req_file}.bin'
-try:
-    if _req_path is not None:
-        with open(_req_path, 'rb') as _rf:
-            _r = _requests.request(_d['method'], _u, params=_d.get('params'), json=_d.get('json'),
-                data=_rf, headers=_h, timeout=_d['timeout'], allow_redirects=False)
-    else:
-        _r = _requests.request(_d['method'], _u, params=_d.get('params'), json=_d.get('json'),
-            data=_b64.b64decode(_d['data']) if _d.get('data') is not None else None,
-            headers=_h, timeout=_d['timeout'], allow_redirects=False)
-finally:
-    if _req_path is not None:
-        try:
-            _os.unlink(_req_path)
-        except FileNotFoundError:
-            pass
-_hdrs = {k:v for k,v in _r.headers.items() if k.lower() in ('content-type','content-disposition','cache-control','etag','last-modified','location')}
-_resp_limit = int(_d.get('response_chunk_threshold') or 0)
-if _resp_limit > 0 and len(_r.content) > _resp_limit:
-    _rid = _uuid.uuid4().hex
-    _resp_path = f'/tmp/drawing_resp_{_rid}.bin'
-    with open(_resp_path, 'wb') as _wf:
-        _wf.write(_r.content)
-    print('DRAWING_RESULT:' + _json.dumps({'status': _r.status_code, 'headers': _hdrs,
-        'body_file': _rid, 'body_size': len(_r.content)}))
-else:
-    print('DRAWING_RESULT:' + _json.dumps({'status': _r.status_code, 'headers': _hdrs,
-        'body': _b64.b64encode(_r.content).decode()}))
-'''
+    @staticmethod
+    def classify(path: str, response_headers: dict | None = None) -> tuple[bool, bool]:
+        norm = path.lstrip('/')
+        if not norm or any(norm == p or norm.startswith(p) for p in _DYNAMIC_API_PREFIXES):
+            return False, False
+        cc = next((v.lower() for k, v in (response_headers or {}).items() if k.lower() == 'cache-control'), '')
+        # ComfyUI's blanket JS middleware adds `Cache-Control: no-store` even to content-hashed Vite
+        # bundles in /assets/ and static /extensions/*.js. Cache them per-endpoint (cleared on restart).
+        if norm.startswith('assets/') or 'immutable' in cc:
+            return True, True
+        if norm.startswith(('extensions/', 'scripts/', 'lib/', 'templates/')):
+            return True, False
+        if PurePosixPath(norm).suffix.lower() in _STATIC_EXTENSIONS:
+            return True, False
+        return False, False
 
-WS_INIT = '''
-import threading as _threading, queue as _queue, json as _json, base64 as _b64
-import websocket as _websocket
-if '_drawing_ws' not in globals():
-    _drawing_ws = {}
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_p = int(_d.get('port') or 8188)
-assert 8188 <= _p <= 8191
-_socket = _websocket.create_connection(f'ws://127.0.0.1:{_p}/ws?' + _d['query'], timeout=20)
-_socket.settimeout(1)
-_entry = {'socket': _socket, 'queue': _queue.Queue(), 'closed': False}
-_drawing_ws[_d['id']] = _entry
-def _drawing_read(entry):
-    try:
-        while not entry['closed']:
-            try:
-                opcode, frame = entry['socket'].recv_data(control_frame=True)
-            except _websocket.WebSocketTimeoutException:
-                continue
-            if opcode == 8:
-                break
-            if opcode == 1:
-                entry['queue'].put({'text': frame.decode() if isinstance(frame,bytes) else frame})
-            elif opcode == 2:
-                entry['queue'].put({'bytes': _b64.b64encode(frame).decode()})
-    except Exception:
-        pass
-    finally:
-        entry['closed'] = True
-        entry['socket'].close()
-_threading.Thread(target=_drawing_read,args=(_entry,),daemon=True).start()
-print('DRAWING_RESULT:' + _json.dumps({'ok':True}))
-'''
+    def clear(self):
+        self._entries.clear()
+        self._total_bytes = 0
 
-WS_POLL = '''
-import json as _json,base64 as _b64,queue as _queue
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_e = _drawing_ws[_d['id']]
-for _m in _d.get('send',[]):
-    if 'text' in _m:
-        _e['socket'].send(_m['text'])
-    elif 'bytes' in _m:
-        _e['socket'].send_binary(_b64.b64decode(_m['bytes']))
-_messages = []
-while True:
-    try:
-        _messages.append(_e['queue'].get_nowait())
-    except _queue.Empty:
-        break
-print('DRAWING_RESULT:' + _json.dumps({'messages':_messages,'closed':_e['closed']}))
-'''
+    def _sync_endpoint(self, endpoint: str | None):
+        if endpoint != self._endpoint:
+            self.clear()
+            self._endpoint = endpoint
+
+    def get(self, endpoint: str | None, port: int, cache_key: str) -> dict | None:
+        self._sync_endpoint(endpoint)
+        entry = self._entries.get((port, cache_key))
+        if entry is None:
+            return None
+        if not entry['immutable'] and (time.monotonic() - entry['stored_at']) > self._revalidate_ttl:
+            self._total_bytes -= len(entry['body'])
+            self._entries.pop((port, cache_key), None)
+            return None
+        self._entries.move_to_end((port, cache_key))
+        return entry
+
+    def put(self, endpoint: str | None, port: int, cache_key: str, headers: dict, body: bytes, *, immutable: bool):
+        self._sync_endpoint(endpoint)
+        if len(body) > STATIC_CACHE_MAX_ENTRY_BYTES or len(body) > self._max_bytes:
+            return
+        key = (port, cache_key)
+        prev = self._entries.pop(key, None)
+        if prev is not None:
+            self._total_bytes -= len(prev['body'])
+        stored_headers = {k: v for k, v in headers.items() if k.lower() != 'cache-control'}
+        if immutable:
+            stored_headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        else:
+            orig_cc = next((v for k, v in headers.items() if k.lower() == 'cache-control'), '')
+            stored_headers['Cache-Control'] = 'no-cache' if (not orig_cc or 'no-store' in orig_cc.lower()) else orig_cc
+        self._entries[key] = {
+            'headers': stored_headers,
+            'body': body,
+            'immutable': immutable,
+            'stored_at': time.monotonic(),
+        }
+        self._total_bytes += len(body)
+        while self._total_bytes > self._max_bytes and self._entries:
+            _, evicted = self._entries.popitem(last=False)
+            self._total_bytes -= len(evicted['body'])
 
 # Each worker and each control cell has its own globals; only jobs are shared.
 SYNC_WORKER = '''
@@ -630,95 +568,29 @@ print('DRAWING_RESULT:'+json.dumps(snapshot))
 SYNC_CODE = 'exec(' + repr(SYNC_CONTROL.replace('WORKER_SOURCE', repr(SYNC_WORKER)).replace('RUNNER_SOURCE', repr(SYNC_SUBPROCESS_BOOTSTRAP))) + ", {'_jobs':globals().setdefault('_drawing_model_jobs',{}), '_payload':PAYLOAD})"
 
 
-ACTIVE_PORTS_CODE = '''
-import base64 as _b64, json as _json, requests as _requests
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_alive = []
-for _p in _d.get('ports', [8188]):
-    _p = int(_p)
-    if not 8188 <= _p <= 8191:
-        continue
-    try:
-        if _requests.get(f'http://127.0.0.1:{_p}/system_stats', timeout=2).status_code == 200:
-            _alive.append(_p)
-    except Exception:
-        pass
-print('DRAWING_RESULT:' + _json.dumps({'ports': _alive}))
-'''
-
-POLL_TASK_STATE_CODE = '''
-import base64 as _b64, json as _json, queue as _queue, requests as _requests, time as _time
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_p = int(_d.get('port') or 8188)
-assert 8188 <= _p <= 8191
-_pid = str(_d['prompt_id'])
-_e = _drawing_ws.get(_d.get('ws_id'))
-_messages = []
-_closed = True
-if _e:
-    _e['lease'] = _time.monotonic()
-    while True:
-        try:
-            _messages.append(_e['queue'].get_nowait())
-        except _queue.Empty:
-            break
-    _closed = bool(_e.get('closed'))
-_hr = _requests.get(f'http://127.0.0.1:{_p}/history/{_pid}', timeout=10)
-if _hr.status_code >= 400:
-    print('DRAWING_RESULT:' + _json.dumps({'http_error': f'ComfyUI HTTP {_hr.status_code}', 'messages': _messages, 'closed': _closed}))
-else:
-    _history = _hr.json() if _hr.content else {}
-    _item = _history.get(_pid) if isinstance(_history, dict) else None
-    _state = _item.get('status', {}) if isinstance(_item, dict) else {}
-    _queue_data = {}
-    if not (_state.get('completed') or _state.get('status_str') == 'error'):
-        _qr = _requests.get(f'http://127.0.0.1:{_p}/queue', timeout=10)
-        if _qr.status_code >= 400:
-            print('DRAWING_RESULT:' + _json.dumps({'http_error': f'ComfyUI HTTP {_qr.status_code}', 'messages': _messages, 'closed': _closed}))
-            _history = None
-        else:
-            _queue_data = _qr.json() if _qr.content else {}
-            _active = (_queue_data.get('queue_running', []) if isinstance(_queue_data, dict) else []) + (_queue_data.get('queue_pending', []) if isinstance(_queue_data, dict) else [])
-            if not _item and not any(str(_q[1]) == _pid for _q in _active):
-                _hr2 = _requests.get(f'http://127.0.0.1:{_p}/history/{_pid}', timeout=10)
-                if _hr2.status_code == 200 and _hr2.content:
-                    _history = _hr2.json()
-    if _history is not None:
-        print('DRAWING_RESULT:' + _json.dumps({'messages': _messages, 'closed': _closed, 'history': _history, 'queue': _queue_data}))
-'''
-
-OBJECT_INFO_SUBSET_CODE = '''
-import base64 as _b64, json as _json, requests as _requests
-from urllib.parse import quote as _quote
-_d = _json.loads(_b64.b64decode(PAYLOAD))
-_p = int(_d.get('port') or 8188)
-assert 8188 <= _p <= 8191
-_out = {}
-_fallback = False
-for _cls in _d.get('classes') or []:
-    _r = _requests.get(f'http://127.0.0.1:{_p}/object_info/' + _quote(str(_cls), safe=''), timeout=15)
-    if _r.status_code == 200 and _r.content:
-        _data = _r.json()
-        if isinstance(_data, dict):
-            if str(_cls) in _data or 'input' not in _data:
-                _out.update(_data)
-            else:
-                _out[str(_cls)] = _data
-    elif _r.status_code != 404:
-        _fallback = True
-        break
-print('DRAWING_RESULT:' + _json.dumps({'nodes': _out, 'fallback': _fallback}))
-'''
-
 class Comfy:
     def __init__(self, runtime):
         self.runtime = runtime
         self.sync_locks = {}
-        self.execution_sockets = {}
+        self.execution_streams = {}
         self.execution_ports = {}
         self.sync_poll_interval = 2.0
         self.sync_poll_max_timeouts = 6
         self.sync_start_max_timeouts = 3
+        self.asset_cache = _StaticAssetCache()
+        self.mux = ComfyMuxBridge(runtime, on_endpoint_change=self.asset_cache.clear)
+
+    def schedule_prewarm(self):
+        self.mux.schedule_prewarm()
+
+    def clear_asset_cache(self):
+        self.asset_cache.clear()
+
+    async def close(self, *, delete_remote: bool = False):
+        for cid in list(self.execution_streams):
+            await self.close_execution(cid)
+        self.asset_cache.clear()
+        await self.mux.close(delete_remote=delete_remote)
 
     async def _run(self, source, payload, timeout=120, *, interrupt_on_timeout=True):
         encoded = base64.b64encode(jsonlib.dumps(payload).encode()).decode()
@@ -751,107 +623,26 @@ class Comfy:
         if callable(touch):
             touch(persist=False)
 
-    async def _cleanup_temp_file(self, kind: str, temp_id: str):
-        try:
-            await self._run(HTTP_CLEANUP_TEMP_CODE, {'kind': kind, 'id': temp_id}, timeout=15, interrupt_on_timeout=False)
-        except Exception:
-            pass
-
-    async def _stage_request_body(self, payload_bytes: bytes) -> str:
-        stage_id = uuid.uuid4().hex
-        part = CHUNKED_UPLOAD_PART_BYTES
-        try:
-            for offset in range(0, len(payload_bytes), part):
-                chunk = payload_bytes[offset:offset + part]
-                self._touch_runtime()
-                res = await self._run(
-                    HTTP_STAGE_CHUNK_CODE,
-                    {'id': stage_id, 'chunk': base64.b64encode(chunk).decode(), 'append': offset > 0},
-                    timeout=60,
-                )
-                if int(res.get('written') or 0) != len(chunk):
-                    raise AdapterError('GPU侧分片上传长度校验失败')
-            return stage_id
-        except BaseException:
-            await self._cleanup_temp_file('req', stage_id)
-            raise
-
-    async def _read_staged_response(self, response_id: str, expected_size: int) -> bytes:
-        part = CHUNKED_RESPONSE_PART_BYTES
-        chunks = []
-        offset = 0
-        cleaned = False
-        try:
-            while True:
-                self._touch_runtime()
-                is_final = expected_size > 0 and (offset + part) >= expected_size
-                res = await self._run(
-                    HTTP_READ_CHUNK_CODE,
-                    {'id': response_id, 'offset': offset, 'size': part, 'cleanup': is_final},
-                    timeout=60,
-                )
-                if is_final:
-                    cleaned = True
-                raw = base64.b64decode(res.get('chunk') or '')
-                if raw:
-                    chunks.append(raw)
-                    offset += len(raw)
-                if res.get('eof') or is_final or not raw:
-                    break
-            assembled = b''.join(chunks)
-            if expected_size > 0 and len(assembled) != expected_size:
-                raise AdapterError('GPU侧分片下载长度校验失败')
-            return assembled
-        finally:
-            if not cleaned:
-                await self._cleanup_temp_file('resp', response_id)
-
     async def raw_request(self, method, path, json=None, data=None, params=None, headers=None, timeout=120, files=None, port=8188):
+        self._touch_runtime()
         headers = dict(headers or {})
         if files:
-            import httpx
             # Encode multipart locally without making an outbound request; binary preserved.
             request = httpx.Request(method, 'http://127.0.0.1/', data=data, files=files)
             data = request.read()
             headers['Content-Type'] = request.headers['content-type']
+        elif json is not None:
+            data = jsonlib.dumps(json).encode('utf-8')
+            headers.setdefault('Content-Type', 'application/json')
         elif isinstance(data, dict):
-            data = urlencode(data).encode()
+            data = urlencode(data).encode('utf-8')
             headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
         if isinstance(data, str):
-            data = data.encode()
-        payload = {
-            'port': self._port(port),
-            'method': method.upper(),
-            'path': self._path(path),
-            'json': json,
-            'data': None,
-            'params': params,
-            'headers': headers,
-            'timeout': timeout,
-            'response_chunk_threshold': CHUNKED_RESPONSE_THRESHOLD,
-        }
-        stage_id = None
-        if data is not None and len(data) > CHUNKED_UPLOAD_THRESHOLD:
-            stage_id = await self._stage_request_body(data)
-            payload['data_file'] = stage_id
-        elif data is not None:
-            payload['data'] = base64.b64encode(data).decode()
-        try:
-            result = await self._run(HTTP_CODE, payload, timeout=timeout + 30)
-        except BaseException:
-            if stage_id is not None:
-                await self._cleanup_temp_file('req', stage_id)
-            raise
-        if result.get('body_file'):
-            result['body'] = await self._read_staged_response(
-                str(result['body_file']),
-                int(result.get('body_size') or 0),
-            )
-            result.pop('body_file', None)
-            result.pop('body_size', None)
-        else:
-            result['body'] = base64.b64decode(result['body'])
-        return result
+            data = data.encode('utf-8')
+        return await self.mux.http_request(
+            method.upper(), self._path(path), port=self._port(port),
+            params=params, data=data, headers=headers, timeout=timeout,
+        )
 
     async def request(self, method, path, json=None, data=None, **kwargs):
         r = await self.raw_request(method, path, json=json, data=data, **kwargs)
@@ -864,15 +655,35 @@ class Comfy:
 
     async def proxy(self, path, request):
         from starlette.responses import Response
+        method = request.method.upper()
         query = list(request.query_params.multi_items())
         safe_headers = {k: v for k, v in request.headers.items() if k.lower() in {'content-type', 'accept', 'if-none-match', 'if-modified-since', 'range'}}
-        r = await self.raw_request(request.method, path, data=await request.body(), params=query, headers=safe_headers)
-        headers = r['headers']
+        norm_path = self._path(path)
+        endpoint = (self.runtime.handle or {}).get('endpoint')
+        cache_eligible = method == 'GET' and 'range' not in {k.lower() for k in safe_headers}
+        cache_key = norm_path + ('?' + urlencode(query) if query else '')
+        if cache_eligible:
+            cached = self.asset_cache.get(endpoint, 8188, cache_key)
+            if cached is not None:
+                inm = next((v for k, v in safe_headers.items() if k.lower() == 'if-none-match'), None)
+                etag = next((v for k, v in cached['headers'].items() if k.lower() == 'etag'), None)
+                if inm and etag and inm == etag:
+                    return Response(b'', status_code=304, headers=dict(cached['headers']))
+                return Response(cached['body'], status_code=200, headers=dict(cached['headers']))
+        r = await self.raw_request(method, norm_path, data=await request.body(), params=query, headers=safe_headers)
+        headers = dict(r['headers'])
         for key in list(headers):
             if key.lower() == 'location' and headers[key].startswith('/'):
                 headers[key] = '/comfy' + headers[key]
         content_type = next((v for k, v in headers.items() if k.lower() == 'content-type'), '')
         body = r['body']
+        if cache_eligible and r['status'] == 200 and 'text/html' not in content_type:
+            cacheable, immutable = _StaticAssetCache.classify(norm_path, headers)
+            if cacheable:
+                self.asset_cache.put(endpoint, 8188, cache_key, headers, body, immutable=immutable)
+                cached_entry = self.asset_cache.get(endpoint, 8188, cache_key)
+                if cached_entry is not None:
+                    headers = dict(cached_entry['headers'])
         if 'text/html' in content_type:
             # Base href keeps official frontend assets/API under the authenticated mount.
             body = body.replace(b'<head>', b'<head><base href="/comfy/">', 1)
@@ -893,147 +704,156 @@ class Comfy:
             raise AdapterError('GPU控制通道轮询超时，将自动重试') from None
 
     async def object_info_for(self, classes, port=8188):
-        """Fetch /object_info schemas only for the specified node classes."""
+        """Fetch /object_info schemas only for the specified node classes concurrently."""
         unique = list(dict.fromkeys(str(c) for c in (classes or []) if c))
         if not unique:
             return {}
-        res = await self._run(
-            OBJECT_INFO_SUBSET_CODE,
-            {'port': self._port(port), 'classes': unique},
-            timeout=45,
+        port = self._port(port)
+        responses = await asyncio.gather(
+            *(self.raw_request('GET', '/object_info/' + quote(cls, safe=''), port=port, timeout=15) for cls in unique)
         )
-        if res.get('fallback'):
-            return await self.request('GET', '/object_info', port=port)
-        return res.get('nodes') or {}
+        out = {}
+        for cls, resp in zip(unique, responses):
+            if resp['status'] == 200 and resp['body']:
+                parsed = jsonlib.loads(resp['body'])
+                if isinstance(parsed, dict):
+                    if cls in parsed or 'input' not in parsed:
+                        out.update(parsed)
+                    else:
+                        out[cls] = parsed
+            elif resp['status'] != 404:
+                return await self.request('GET', '/object_info', port=port)
+        return out
 
     async def active_ports(self, ports=(8188, 8189)):
-        res = await self._run(ACTIVE_PORTS_CODE, {'ports': [self._port(p) for p in ports]}, timeout=15)
-        return [int(p) for p in res.get('ports', [])]
+        return await self.mux.active_ports([self._port(p) for p in ports], timeout=15)
 
     async def open_execution(self, client_id, port=8188):
         port = self._port(port)
         self.execution_ports[client_id] = port
-        ident = self.execution_sockets.setdefault(client_id, uuid.uuid4().hex)
-        source = WS_INIT.replace('import websocket as _websocket', 'import websocket as _websocket\nimport time as _time')
-        source = source.replace("_socket = _websocket.create_connection", "if _time.time() > _d['expires_at']:\n    raise RuntimeError('Expired subscription')\n_old = _drawing_ws.pop(_d['id'], None)\nif _old:\n    _old['closed'] = True\n    _old['socket'].close()\n_socket = _websocket.create_connection")
-        source = source.replace('timeout=20', 'timeout=5')
-        source = source.replace('_queue.Queue()', '_queue.Queue(maxsize=512)')
-        source = source.replace("'closed': False", "'closed': False, 'lease': _time.monotonic()")
-        source = source.replace("while not entry['closed']:", "while not entry['closed']:\n            if _time.monotonic() - entry['lease'] > 90:\n                break")
-        source = source.replace("entry['queue'].put({'text': frame.decode() if isinstance(frame,bytes) else frame})", "text = frame.decode() if isinstance(frame,bytes) else frame\n                try:\n                    event = _json.loads(text)\n                except ValueError:\n                    continue\n                if event.get('type') not in {'executing','progress','execution_start','execution_success','execution_error','execution_interrupted'}:\n                    continue\n                if entry['queue'].full():\n                    try: entry['queue'].get_nowait()\n                    except _queue.Empty: pass\n                entry['queue'].put({'text': text})")
-        source = source.replace('elif opcode == 2:', 'elif False:')
-        return await self._execution_control(source, {'id': ident, 'port': port, 'query': urlencode({'clientId': client_id}), 'expires_at': time.time()+15})
+        await self.close_execution(client_id, keep_port=True)
+        stream = await self.mux.open_ws(urlencode({'clientId': client_id}), port=port, filter_exec=True, timeout=15)
+        events = collections.deque(maxlen=512)
+        entry = {'stream': stream, 'events': events, 'closed': False, 'task': None}
+        async def _pump():
+            try:
+                while True:
+                    msg = await stream.receive()
+                    if msg is None:
+                        break
+                    if msg[0] == 'text':
+                        try:
+                            ev = jsonlib.loads(msg[1])
+                        except ValueError:
+                            continue
+                        if isinstance(ev, dict):
+                            events.append(ev)
+            finally:
+                entry['closed'] = True
+        entry['task'] = asyncio.create_task(_pump())
+        self.execution_streams[client_id] = entry
+        return {'ok': True}
+
+    def _drain_execution_events(self, client_id):
+        entry = self.execution_streams.get(client_id)
+        if not entry:
+            return [], True
+        drained = list(entry['events'])
+        entry['events'].clear()
+        return drained, bool(entry['closed'] or entry['stream'].closed)
 
     async def poll_execution(self, client_id):
-        if client_id not in self.execution_sockets:
+        if client_id not in self.execution_streams:
             await self.open_execution(client_id, port=self.execution_ports.get(client_id, 8188))
-        source = WS_POLL.replace("_e = _drawing_ws[_d['id']]", "_e = _drawing_ws[_d['id']]\n_e['lease'] = __import__('time').monotonic()")
-        result = await self._execution_control(source, {'id': self.execution_sockets[client_id]})
-        events = []
-        for message in result.get('messages', []):
-            try:
-                event = jsonlib.loads(message.get('text', ''))
-            except (ValueError, TypeError):
-                continue
-            if isinstance(event, dict):
-                events.append(event)
-        if result.get('closed'):
+        events, closed = self._drain_execution_events(client_id)
+        if closed:
             await self.open_execution(client_id, port=self.execution_ports.get(client_id, 8188))
         return events
 
     async def poll_task_state(self, client_id, prompt_id, port=8188):
-        """Fetch buffered WS progress events plus /history and /queue in one Jupyter round-trip."""
+        """Drain push-buffered WS progress events plus fetch /history and /queue over the mux."""
         port = self._port(port)
-        if client_id not in self.execution_sockets:
+        if client_id not in self.execution_streams:
             try:
                 await self.open_execution(client_id, port=port)
             except Exception:
                 pass
-        ws_id = self.execution_sockets.get(client_id)
-        result = await self._execution_control(
-            POLL_TASK_STATE_CODE,
-            {'ws_id': ws_id, 'port': port, 'prompt_id': str(prompt_id)},
-            timeout=25,
-        )
-        if result.get('http_error'):
-            raise AdapterError(result['http_error'])
-        events = []
-        for message in result.get('messages', []):
-            try:
-                event = jsonlib.loads(message.get('text', ''))
-            except (ValueError, TypeError):
-                continue
-            if isinstance(event, dict):
-                events.append(event)
-        if result.get('closed'):
+        events, closed = self._drain_execution_events(client_id)
+        pid = str(prompt_id)
+        hr = await self.raw_request('GET', f'/history/{quote(pid, safe="")}', port=port, timeout=15)
+        if hr['status'] >= 400:
+            raise AdapterError(f"ComfyUI HTTP {hr['status']}")
+        history = jsonlib.loads(hr['body']) if hr['body'] else {}
+        item = history.get(pid) if isinstance(history, dict) else None
+        state = item.get('status', {}) if isinstance(item, dict) else {}
+        queue_data = {}
+        if not (state.get('completed') or state.get('status_str') == 'error'):
+            qr = await self.raw_request('GET', '/queue', port=port, timeout=15)
+            if qr['status'] >= 400:
+                raise AdapterError(f"ComfyUI HTTP {qr['status']}")
+            queue_data = jsonlib.loads(qr['body']) if qr['body'] else {}
+            active = (queue_data.get('queue_running', []) if isinstance(queue_data, dict) else []) + (queue_data.get('queue_pending', []) if isinstance(queue_data, dict) else [])
+            if not item and not any(str(q[1]) == pid for q in active):
+                hr2 = await self.raw_request('GET', f'/history/{quote(pid, safe="")}', port=port, timeout=15)
+                if hr2['status'] == 200 and hr2['body']:
+                    history = jsonlib.loads(hr2['body'])
+        if closed:
             try:
                 await self.open_execution(client_id, port=self.execution_ports.get(client_id, port))
             except Exception:
                 pass
-        return {
-            'events': events,
-            'history': result.get('history') or {},
-            'queue': result.get('queue') or {},
-        }
+        return {'events': events, 'history': history or {}, 'queue': queue_data or {}}
 
-    async def close_execution(self, client_id):
-        self.execution_ports.pop(client_id, None)
-        ident = self.execution_sockets.pop(client_id, None)
-        if ident is None:
+    async def close_execution(self, client_id, *, keep_port: bool = False):
+        if not keep_port:
+            self.execution_ports.pop(client_id, None)
+        entry = self.execution_streams.pop(client_id, None)
+        if entry is None:
             return
-        source = "import json as _json,base64 as _b64\n_d=_json.loads(_b64.b64decode(PAYLOAD))\n_e=_drawing_ws.pop(_d['id'],None)\nif _e:\n _e['closed']=True\n _e['socket'].close()\nprint('DRAWING_RESULT:'+_json.dumps({'closed':True}))"
-        try:
-            await self._execution_control(source, {'id': ident})
-        except (Exception, asyncio.CancelledError):
-            pass  # Orphaned readers also expire through their lease.
+        task = entry.get('task')
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await entry['stream'].close()
 
     async def websocket_proxy(self, ws):
         # The caller MUST authenticate before invoking. Browser credentials never enter GPU.
         await ws.accept()
-        ident = uuid.uuid4().hex
-        queue = asyncio.Queue()
         client = ws.query_params.get('clientId') or uuid.uuid4().hex
-        await self._run(WS_INIT, {'id': ident, 'query': urlencode({'clientId': client})}, timeout=40)
-        async def receive():
-            try:
-                while True:
-                    m = await ws.receive()
-                    if m['type'] == 'websocket.disconnect':
-                        break
-                    if m.get('text') is not None:
-                        await queue.put({'text': m['text']})
-                    elif m.get('bytes') is not None:
-                        await queue.put({'bytes': base64.b64encode(m['bytes']).decode()})
-            finally:
-                await queue.put(None)
-        reader = asyncio.create_task(receive())
         try:
-            while True:
-                messages, closed = [], False
-                while not queue.empty():
-                    m = queue.get_nowait()
-                    if m is None:
-                        closed = True
-                    else:
-                        messages.append(m)
-                if closed:
-                    break
-                result = await self._run(WS_POLL, {'id': ident, 'send': messages}, timeout=30)
-                for m in result.get('messages', []):
-                    if 'text' in m:
-                        await ws.send_text(m['text'])
-                    else:
-                        await ws.send_bytes(base64.b64decode(m['bytes']))
-                if result.get('closed'):
-                    break
-                await asyncio.sleep(.3)
-        finally:
-            reader.cancel()
-            await asyncio.gather(reader, return_exceptions=True)
+            stream = await self.mux.open_ws(urlencode({'clientId': client}), port=8188, filter_exec=False, timeout=20)
+        except Exception:
             try:
-                await self.runtime.execute(f"_e=globals().get('_drawing_ws',{{}}).pop({ident!r},None)\nif _e:\n _e['closed']=True\n _e['socket'].close()", timeout=10)
-            except AdapterError:
+                await ws.close(code=1011)
+            except RuntimeError:
                 pass
+            return
+        async def _browser_to_comfy():
+            while True:
+                msg = await ws.receive()
+                if msg['type'] == 'websocket.disconnect':
+                    break
+                if msg.get('text') is not None:
+                    await stream.send_text(msg['text'])
+                elif msg.get('bytes') is not None:
+                    await stream.send_bytes(msg['bytes'])
+        async def _comfy_to_browser():
+            while True:
+                item = await stream.receive()
+                if item is None:
+                    break
+                if item[0] == 'text':
+                    await ws.send_text(item[1])
+                else:
+                    await ws.send_bytes(item[1])
+        tasks = [asyncio.create_task(_browser_to_comfy()), asyncio.create_task(_comfy_to_browser())]
+        try:
+            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            await stream.close()
             try:
                 await ws.close()
             except RuntimeError:

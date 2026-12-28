@@ -159,6 +159,8 @@ def emit(event, payload=None):
                 _reset_gpu_model_states(reason='endpoint_changed', new_endpoint=ep)
             elif prev_ep != ep:
                 db.save('settings', {'id': 'main', 'last_gpu_endpoint': ep})
+            if comfy is not None and hasattr(comfy, 'schedule_prewarm'):
+                comfy.schedule_prewarm()
     message = {'event': event, 'data': payload}
     for queue in tuple(listeners):
         if queue.full():
@@ -237,6 +239,8 @@ async def lifespan(app):
     )
     tasks = Tasks(db, runtime, comfy, drive, workflows, emit, gallery=gallery, sync_model=sync_model)
     await tasks.start()
+    if runtime.handle.get('state') == 'ready' and runtime.handle.get('endpoint') and hasattr(comfy, 'schedule_prewarm'):
+        comfy.schedule_prewarm()
     if llm_runtime.handle.get('state') == 'ready' and llm_runtime.handle.get('endpoint'):
         llm_runtime._schedule_prewarm()
     watchdog = spawn(idle_watchdog())
@@ -249,6 +253,8 @@ async def lifespan(app):
     if sync_tasks:
         await asyncio.gather(*sync_tasks.values(), return_exceptions=True)
     await tasks.stop()
+    if comfy is not None and hasattr(comfy, 'close'):
+        await comfy.close(delete_remote=True)
     if llm_runtime is not None:
         await llm_runtime._close_proxy_pool(delete_remote=True)
     if gallery and hasattr(gallery, 'close'):
@@ -766,6 +772,8 @@ async def start_runtime(request: Request):
 
 @app.post('/api/runtime/stop')
 async def stop_runtime():
+    if comfy is not None and hasattr(comfy, 'close'):
+        await comfy.close(delete_remote=False)
     res = await runtime.stop(reason='手动关机', trigger='manual')
     _reset_gpu_model_states(reason='manual_stop', new_endpoint='')
     _invalidate_task_caches()
@@ -774,6 +782,8 @@ async def stop_runtime():
 
 @app.post('/api/runtime/reset')
 async def reset_runtime():
+    if comfy is not None and hasattr(comfy, 'close'):
+        await comfy.close(delete_remote=False)
     res = await runtime.reset()
     _reset_gpu_model_states(reason='runtime_reset', new_endpoint='')
     _invalidate_task_caches()
@@ -782,6 +792,8 @@ async def reset_runtime():
 
 @app.post('/api/runtime/recover')
 async def recover_runtime():
+    if comfy is not None and hasattr(comfy, 'close'):
+        await comfy.close(delete_remote=False)
     res = await runtime.reset()
     _reset_gpu_model_states(reason='runtime_recover', new_endpoint='')
     _invalidate_task_caches()
@@ -790,8 +802,12 @@ async def recover_runtime():
 
 @app.post('/api/runtime/restart')
 async def restart_comfy():
+    if comfy is not None and hasattr(comfy, 'clear_asset_cache'):
+        comfy.clear_asset_cache()
     res = await runtime.restart_comfy()
     _invalidate_task_caches()
+    if comfy is not None and hasattr(comfy, 'schedule_prewarm'):
+        comfy.schedule_prewarm()
     return res
 
 
@@ -865,6 +881,8 @@ async def idle_watchdog_tick(*, now=None):
     reason = f'空闲超时自动关机（已空闲 {idle_min:.1f} 分钟 > 阈值 {idle_minutes:g} 分钟）'
     log.info('Idle watchdog stopping runtime: %s (mode=%s, ready_at=%s, anchor=%s)',
              reason, _effective_runtime_mode(latest_state, latest_config), latest_state.get('ready_at'), latest_last)
+    if comfy is not None and hasattr(comfy, 'close'):
+        await comfy.close(delete_remote=False)
     await runtime.stop(reason=reason, trigger='idle_watchdog', require_ready=True)
     _reset_gpu_model_states(reason='idle_watchdog', new_endpoint='')
     _invalidate_task_caches()
