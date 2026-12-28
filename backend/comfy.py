@@ -856,7 +856,7 @@ class Comfy:
             await stream.close()
             try:
                 await ws.close()
-            except RuntimeError:
+            except Exception:
                 pass
 
     def model_path(self, row):

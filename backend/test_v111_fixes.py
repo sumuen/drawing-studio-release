@@ -759,9 +759,20 @@ class V111FixesTests(unittest.IsolatedAsyncioTestCase):
             ):
                 client = TestClient(main.app)
 
-                # 1) Login -> session cookie
+                # 0) Unauthenticated browser navigation to /comfy/ redirects to login page,
+                #    while non-HTML / API paths still return 401 JSON.
+                r_comfy_html = client.get('/comfy/', headers={'Accept': 'text/html'}, follow_redirects=False)
+                self.assertEqual(r_comfy_html.status_code, 302)
+                self.assertEqual(r_comfy_html.headers.get('location'), '/')
+                r_comfy_api = client.get('/comfy/', headers={'Accept': 'application/json'}, follow_redirects=False)
+                self.assertEqual(r_comfy_api.status_code, 401)
+                r_comfy_sub = client.get('/comfy/system_stats', headers={'Accept': 'text/html'}, follow_redirects=False)
+                self.assertEqual(r_comfy_sub.status_code, 401)
+
+                # 1) Login -> session cookie (SameSite=Lax for cross-site links like Raft -> /comfy/)
                 r_login = client.post('/api/auth/login', json={'password': 'init-secret'})
                 self.assertEqual(r_login.status_code, 200)
+                self.assertIn('samesite=lax', (r_login.headers.get('set-cookie') or '').lower())
                 old_cookie = client.cookies.get('drawing_session')
                 self.assertTrue(old_cookie)
 

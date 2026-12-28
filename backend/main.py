@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from .database import Database
 from .auth import Auth, password_hash, password_hash_async
@@ -282,6 +282,13 @@ async def authenticate(request: Request, call_next):
         try:
             request.state.identity = auth.check(request)
         except HTTPException as exc:
+            if (
+                exc.status_code == 401
+                and request.method == 'GET'
+                and request.url.path == '/comfy/'
+                and 'text/html' in (request.headers.get('accept') or '').lower()
+            ):
+                return RedirectResponse('/', status_code=302)
             return JSONResponse({'detail': exc.detail}, status_code=exc.status_code, headers=getattr(exc, 'headers', None))
     started = time.monotonic()
     response = await call_next(request)
@@ -323,7 +330,7 @@ async def login(request: Request):
     password = body.get('password', '') if isinstance(body, dict) else ''
     token = await auth.login_async(password, client_ip=client_ip)
     response = JSONResponse({'ok': True})
-    response.set_cookie('drawing_session', token, httponly=True, samesite='strict', secure=request.url.scheme == 'https', max_age=86400 * 30)
+    response.set_cookie('drawing_session', token, httponly=True, samesite='lax', secure=request.url.scheme == 'https', max_age=86400 * 30)
     return response
 
 
@@ -470,7 +477,7 @@ async def update_settings(request: Request):
     if password_changed and used_session_cookie:
         new_token = auth.issue_session()
         response = JSONResponse(result)
-        response.set_cookie('drawing_session', new_token, httponly=True, samesite='strict', secure=request.url.scheme == 'https', max_age=86400 * 30)
+        response.set_cookie('drawing_session', new_token, httponly=True, samesite='lax', secure=request.url.scheme == 'https', max_age=86400 * 30)
         return response
     return result
 
